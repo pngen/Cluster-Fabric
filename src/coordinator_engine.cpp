@@ -614,6 +614,12 @@ void sort_unique_ids(std::vector<FailureDomainId>& ids) {
     return reject_with(RejectionReason::LimitExceeded, ErrorStage::ValidateReference,
                        "rack/" + rack.value(), "rack count would exceed the configured bound");
   }
+  if (request.authority.boot.has_value() && ctx.state.is_boot_fenced(*request.authority.boot)) {
+    return reject_with(RejectionReason::StaleRackBoot, ErrorStage::ValidateAuthority,
+                       "rack/" + rack.value(),
+                       "process incarnation " + request.authority.boot->value() +
+                           " is permanently fenced and cannot mutate cluster state");
+  }
 
   RackRecord record;
   record.reference.rack = rack;
@@ -658,6 +664,32 @@ void sort_unique_ids(std::vector<FailureDomainId>& ids) {
     return reject_with(RejectionReason::Retired, ErrorStage::ValidateReference, "rack/" + rack.value(),
                        "rack identity is retired and cannot be re-admitted");
   }
+  // The record is owned by the incarnation that authored the publication. A
+  // reference naming another incarnation would hand the rack - and the fence that
+  // follows a disconnect - to a process that never published it.
+  if (request.authority.boot.has_value()) {
+    if (incoming.boot.view().empty()) {
+      incoming.boot = *request.authority.boot;
+    } else if (incoming.boot != *request.authority.boot) {
+      // A fenced author is reported as fenced first, as for every other rack mutation.
+      if (ctx.state.is_boot_fenced(*request.authority.boot)) {
+        return reject_with(RejectionReason::StaleRackBoot, ErrorStage::ValidateAuthority,
+                           "rack/" + rack.value(),
+                           "process incarnation " + request.authority.boot->value() +
+                               " is permanently fenced and cannot mutate cluster state");
+      }
+      return reject_with(RejectionReason::NotAuthorized, ErrorStage::ValidateAuthority,
+                         "rack/" + rack.value(),
+                         "publication names process incarnation " + incoming.boot.value() +
+                             " but was authored by " + request.authority.boot->value(),
+                         "boot_identity_mismatch");
+    }
+  } else if (!incoming.boot.view().empty() && ctx.state.is_boot_fenced(incoming.boot)) {
+    return reject_with(RejectionReason::StaleRackBoot, ErrorStage::ValidateAuthority,
+                       "rack/" + rack.value(),
+                       "process incarnation " + incoming.boot.value() +
+                           " is permanently fenced and cannot mutate cluster state");
+  }
   MutationResult boot_result = validate_boot(ctx, request, rack);
   if (!boot_result.accepted()) {
     return boot_result;
@@ -692,6 +724,15 @@ void sort_unique_ids(std::vector<FailureDomainId>& ids) {
                            "rack/" + rack.value(),
                            "publication conflicts with the authoritative record at generation " +
                                incoming.generation.str(), "conflicting_rack_publication");
+      }
+      // Republishing identical content does not transfer the rack to another
+      // publisher.
+      if (record.reference.publisher.has_value() && incoming.publisher.has_value() &&
+          *record.reference.publisher != *incoming.publisher) {
+        return reject_with(RejectionReason::NotAuthorized, ErrorStage::ValidateAuthority,
+                           "rack/" + rack.value(),
+                           "only the owning publisher may publish this rack; owner is " +
+                               record.reference.publisher->value());
       }
       // A byte-identical republication under the same generation, boot,
       // publisher and publication counter changes nothing authoritative and is
@@ -943,6 +984,12 @@ void sort_unique_ids(std::vector<FailureDomainId>& ids) {
     return reject_with(RejectionReason::StaleRackBoot, ErrorStage::ValidateAuthority,
                        "rack/" + rack.value(),
                        "recovery must use a fresh process incarnation, not the fenced one");
+  }
+  // A recovery is still a rack mutation: it may not take a rack from the
+  // incarnation that currently publishes it, nor from its owning publisher.
+  MutationResult boot_result = validate_boot(ctx, request, rack);
+  if (!boot_result.accepted()) {
+    return boot_result;
   }
   const RackGeneration current = it->second.reference.generation;
   RackGeneration target = current;
@@ -1325,6 +1372,22 @@ template <class Domain>
     return reject_with(RejectionReason::InvalidRelationship, ErrorStage::ValidateGeneration, subject,
                        "link generation is zero");
   }
+  // A link published by a process incarnation is owned by that incarnation, so
+  // the fence that follows its disconnect reaches the link.
+  if (request.authority.boot.has_value()) {
+    if (!link.boot.has_value()) {
+      link.boot = request.authority.boot;
+    } else if (*link.boot != *request.authority.boot) {
+      return reject_with(RejectionReason::NotAuthorized, ErrorStage::ValidateAuthority, subject,
+                         "link names process incarnation " + link.boot->value() +
+                             " but was authored by " + request.authority.boot->value(),
+                         "boot_identity_mismatch");
+    }
+  } else if (link.boot.has_value() && ctx.state.is_boot_fenced(*link.boot)) {
+    return reject_with(RejectionReason::StaleRackBoot, ErrorStage::ValidateAuthority, subject,
+                       "process incarnation " + link.boot->value() +
+                           " is permanently fenced and cannot mutate cluster state");
+  }
 
   const auto existing = ctx.state.links.find(link.id);
   if (existing != ctx.state.links.end()) {
@@ -1675,6 +1738,38 @@ template <class Domain>
     return common;
   }
 
+  // Fencing is permanent for every kind of publication. The rack-scoped kinds
+  // apply it in validate_boot once their rack is resolved; a registration that
+  // changes nothing is answered by its handler.
+  switch (request.kind) {
+    case MutationKind::PublishInterRackLink:
+    case MutationKind::WithdrawInterRackLink:
+    case MutationKind::PublishPlacementDomain:
+    case MutationKind::PublishCapacityDomain:
+    case MutationKind::PublishFailureDomain:
+    case MutationKind::PublishNetworkDomain:
+    case MutationKind::PublishStorageDomain:
+    case MutationKind::PublishPowerDomain:
+    case MutationKind::PublishCoolingDomain:
+    case MutationKind::PublishLinkDomain:
+    case MutationKind::PublishConstraint:
+    case MutationKind::WithdrawEvidence:
+    case MutationKind::SupersedeTopology:
+    case MutationKind::PublishSnapshot:
+    case MutationKind::RevalidateRecoveredState:
+    case MutationKind::RetireCluster:
+      if (request.authority.boot.has_value() &&
+          ctx.state.is_boot_fenced(*request.authority.boot)) {
+        return reject_with(RejectionReason::StaleRackBoot, ErrorStage::ValidateAuthority,
+                           "boot/" + request.authority.boot->value(),
+                           "process incarnation " + request.authority.boot->value() +
+                               " is permanently fenced and cannot mutate cluster state");
+      }
+      break;
+    default:
+      break;
+  }
+
   switch (request.kind) {
     case MutationKind::DeclareCluster:
       return apply_declare_cluster(ctx, request);
@@ -1972,11 +2067,12 @@ void ClusterCoordinator::Impl::apply_fence(const RackAgentBootId& boot,
     return;
   }
   canonical.last_mutation_at = now();
+  // The fence stands even when it cannot be made durable. Rolling it back would
+  // leave the evidence of a dead incarnation authoritative with nobody left to
+  // fence it again; the next successful commit persists the fence, and a restart
+  // recovers every rack as non-authoritative in any case.
   MutationResult ignored;
-  if (!persist_now(ignored)) {
-    journal.rollback();
-    return;
-  }
+  (void)persist_now(ignored);
   touch_state();
   ++commits;
   ++fence_events;

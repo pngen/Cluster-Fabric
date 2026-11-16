@@ -334,4 +334,31 @@ CF_TEST(rack_agent_lifecycle_against_a_live_coordinator) {
   coordinator.stop();
 }
 
+CF_TEST(coordinator_stop_returns_while_a_peer_is_connected_and_idle) {
+  const ClusterId cluster = test_cluster();
+  CoordinatorConfig config;
+  config.cluster = cluster;
+  config.readiness_contract = ReadinessContract{};
+  config.bind_address = "127.0.0.1";
+  config.port = 0;
+  ClusterCoordinator coordinator(config, nullptr, nullptr);
+  const CoordinatorStartOutcome started = coordinator.start();
+  expect_true(started.ok, "the coordinator did not start: " + started.error.describe());
+  expect_accepted(coordinator.submit(
+                      declare_request(cluster, coordinator.state_copy().coordinator_epoch)),
+                  "declare cluster");
+
+  RackAgent agent(agent_config(cluster, *RackId::parse("rack-idle-1"),
+                               *RackPublisherId::parse("rack-publisher-idle-1"),
+                               RackGeneration::from_raw(1), coordinator.port()));
+  expect_true(agent.connect(), "the agent could not connect: " + agent.status().detail);
+
+  // The peer stays connected and sends nothing more, so the session worker is
+  // inside its read with no byte to deliver when the coordinator is stopped.
+  std::this_thread::sleep_for(std::chrono::milliseconds(400));
+  coordinator.stop();
+  expect_true(!coordinator.running(), "the coordinator still reports running after stop()");
+  agent.stop();
+}
+
 int main() { return cf_test::run("test_rack_agent"); }

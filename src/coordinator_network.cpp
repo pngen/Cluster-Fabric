@@ -129,10 +129,14 @@ namespace {
 
 enum class TransferResult { Ok, Closed, Error, Stopped };
 
-/// Waits until the handle is readable. Returns false on error, true on
-/// readability or poll expiry. The poll interval exists only so a session can
-/// observe the shutdown flag; it is not an operation timeout.
-[[nodiscard]] bool wait_readable(detail::socket_handle handle) noexcept {
+enum class Readiness { Readable, Idle, Error };
+
+/// Waits until the handle is readable or the poll interval expires. The poll
+/// interval exists only so a session can observe the shutdown flag; it is not
+/// an operation timeout. An expired poll is reported as Idle, never as
+/// readable: a blocking read on a socket with nothing to deliver would not see
+/// the shutdown flag again until the peer sent or closed.
+[[nodiscard]] Readiness wait_readable(detail::socket_handle handle) noexcept {
   fd_set read_set;
   FD_ZERO(&read_set);
   FD_SET(static_cast<detail::socket_handle>(handle), &read_set);
@@ -144,7 +148,10 @@ enum class TransferResult { Ok, Closed, Error, Stopped };
 #else
   const int result = ::select(static_cast<int>(handle) + 1, &read_set, nullptr, nullptr, &interval);
 #endif
-  return result >= 0;
+  if (result < 0) {
+    return Readiness::Error;
+  }
+  return result == 0 ? Readiness::Idle : Readiness::Readable;
 }
 
 [[nodiscard]] TransferResult receive_exact(detail::socket_handle handle, char* out, std::size_t count,
@@ -154,8 +161,12 @@ enum class TransferResult { Ok, Closed, Error, Stopped };
     if (stop.load()) {
       return TransferResult::Stopped;
     }
-    if (!wait_readable(handle)) {
+    const Readiness readiness = wait_readable(handle);
+    if (readiness == Readiness::Error) {
       return TransferResult::Error;
+    }
+    if (readiness == Readiness::Idle) {
+      continue;
     }
     const int chunk = ::recv(handle, out + received, static_cast<int>(count - received), 0);
     if (chunk == 0) {
@@ -351,13 +362,15 @@ bool ClusterCoordinator::Impl::send_frame(detail::Session& session, MessageType 
 }
 
 void ClusterCoordinator::Impl::detach_session(std::uint64_t id) {
+  // The session stays in the registry until this function has finished with the
+  // coordinator: stop() treats an empty registry as proof that no session worker
+  // can touch the coordinator any more, so leaving the registry is the last step.
   std::shared_ptr<detail::Session> session;
   {
     std::lock_guard<std::mutex> lock(sessions_mutex);
     const auto it = sessions.find(id);
     if (it != sessions.end()) {
       session = it->second;
-      sessions.erase(it);
     }
   }
   if (session != nullptr && session->boot.has_value()) {
@@ -378,24 +391,24 @@ void ClusterCoordinator::Impl::detach_session(std::uint64_t id) {
       }
       return false;
     });
-    if (!owns_evidence) {
-      ++sessions_closed;
-      return;
-    }
-    const bool fenced = config.fence_on_disconnect;
-    {
-      std::lock_guard<std::mutex> lock(queue_mutex);
-      if (!stopping) {
-        detail::QueueItem item;
-        item.kind = detail::QueueItem::Kind::Fence;
-        item.fence_boot = boot;
-        item.fence_reason = fenced ? "session_closed" : "session_closed_evidence_stale";
-        queue.push_back(std::move(item));
+    if (owns_evidence) {
+      const bool fenced = config.fence_on_disconnect;
+      {
+        std::lock_guard<std::mutex> lock(queue_mutex);
+        if (!stopping) {
+          detail::QueueItem item;
+          item.kind = detail::QueueItem::Kind::Fence;
+          item.fence_boot = boot;
+          item.fence_reason = fenced ? "session_closed" : "session_closed_evidence_stale";
+          queue.push_back(std::move(item));
+        }
       }
+      queue_condition.notify_one();
     }
-    queue_condition.notify_one();
   }
   ++sessions_closed;
+  std::lock_guard<std::mutex> lock(sessions_mutex);
+  sessions.erase(id);
 }
 
 void ClusterCoordinator::Impl::run_accept() {

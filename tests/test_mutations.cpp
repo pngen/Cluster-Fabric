@@ -1785,4 +1785,206 @@ CF_TEST(mutation_fence_boot_of_registered_rack_keeps_invariants) {
   CF_EXPECT(snapshot.accepted());
 }
 
+// ---------------------------------------------------------------------------
+// Ownership and fencing of published evidence
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// Queues a fence and waits until the commit thread has applied it: the barrier
+/// request travels the same FIFO queue behind the fence.
+void fence_and_drain(Engine& engine, const RackAgentBootId& boot) {
+  CF_EXPECT(engine.coordinator().fence_boot(boot, "session_closed"));
+  MutationRequest drain = engine.base(MutationKind::PublishSnapshot);
+  drain.cluster = make_cluster("cluster-other");
+  CF_EXPECT_EQ(engine.submit(drain).reason, RejectionReason::WrongCluster);
+}
+
+}  // namespace
+
+CF_TEST(mutation_rack_record_is_owned_by_the_authoring_incarnation) {
+  Engine engine;
+  declare_cluster(engine);
+  const RackFixture fixture{make_rack("rack-a"), make_publisher("publisher-1"),
+                            make_boot("boot-1"), RackGeneration::from_raw(1),
+                            PublicationGeneration::from_raw(1)};
+
+  // Authored by boot-1, but the reference names another incarnation.
+  MutationRequest spoofed = make_add_rack_request(engine, fixture);
+  spoofed.rack_reference.boot = make_boot("boot-victim");
+  const MutationResult rejected = engine.submit(spoofed);
+  CF_EXPECT_EQ(rejected.outcome, MutationOutcome::Rejected);
+  CF_EXPECT_EQ(rejected.reason, RejectionReason::NotAuthorized);
+  {
+    const ClusterState state = engine.state();
+    CF_EXPECT(state.racks.count(fixture.rack) == 0);
+  }
+
+  // A reference that names no incarnation is recorded under its author.
+  MutationRequest unnamed = make_add_rack_request(engine, fixture);
+  unnamed.rack_reference.boot = RackAgentBootId{};
+  CF_EXPECT_EQ(engine.submit(unnamed).outcome, MutationOutcome::Accepted);
+  CF_EXPECT_EQ(engine.state().racks.at(fixture.rack).reference.boot, fixture.boot);
+  CF_EXPECT(engine.state().racks.at(fixture.rack).authoritative_current);
+
+  // So the fence that follows the author's disconnect reaches the record.
+  fence_and_drain(engine, fixture.boot);
+  CF_EXPECT(!engine.state().racks.at(fixture.rack).authoritative_current);
+  CF_EXPECT(engine.coordinator().invariants().ok());
+}
+
+CF_TEST(mutation_link_is_owned_by_the_authoring_incarnation) {
+  Engine engine;
+  declare_cluster(engine);
+  const RackFixture first = add_rack(engine, "rack-a", "publisher-1", "boot-1", 1, 1);
+  const RackFixture second = add_rack(engine, "rack-b", "publisher-2", "boot-2", 1, 1);
+  const InterRackLinkId id = *InterRackLinkId::parse("link-a-b");
+
+  // boot-1 publishes a link without naming itself: it still owns the link.
+  MutationRequest request = make_link_request(engine, "link-a-b", first.rack, second.rack, 1);
+  request.authority.boot = first.boot;
+  CF_EXPECT_EQ(engine.submit(request).outcome, MutationOutcome::Accepted);
+  {
+    const ClusterState state = engine.state();
+    CF_EXPECT(state.links.at(id).boot.has_value());
+    CF_EXPECT_EQ(*state.links.at(id).boot, first.boot);
+  }
+
+  // A link that names another incarnation than its author is refused.
+  MutationRequest spoofed = make_link_request(engine, "link-b-a", second.rack, first.rack, 1);
+  spoofed.authority.boot = first.boot;
+  spoofed.link->boot = second.boot;
+  const MutationResult rejected = engine.submit(spoofed);
+  CF_EXPECT_EQ(rejected.outcome, MutationOutcome::Rejected);
+  CF_EXPECT_EQ(rejected.reason, RejectionReason::NotAuthorized);
+
+  // The fence of the author reaches its link.
+  fence_and_drain(engine, first.boot);
+  const ClusterState fenced = engine.state();
+  CF_EXPECT(fenced.links.at(id).header.evidence.requires_revalidation());
+  CF_EXPECT(fenced.links.at(id).reachability == Reachability::Unknown);
+}
+
+CF_TEST(mutation_fenced_incarnation_cannot_publish_anything) {
+  Engine engine;
+  declare_cluster(engine);
+  const RackFixture first = add_rack(engine, "rack-a", "publisher-1", "boot-1", 1, 1);
+  const RackFixture second = add_rack(engine, "rack-b", "publisher-2", "boot-2", 1, 1);
+  fence_and_drain(engine, second.boot);
+  CF_EXPECT(engine.state().is_boot_fenced(second.boot));
+  const ClusterState before = engine.state();
+
+  MutationRequest link = make_link_request(engine, "link-a-b", first.rack, second.rack, 1);
+  link.authority.boot = second.boot;
+  CF_EXPECT_EQ(engine.submit(link).reason, RejectionReason::StaleRackBoot);
+
+  MutationRequest domain = make_placement_request(
+      engine, "placement-1", PlacementDomainClass::AvailabilityDomain, {first.rack}, 1);
+  domain.authority.boot = second.boot;
+  CF_EXPECT_EQ(engine.submit(domain).reason, RejectionReason::StaleRackBoot);
+
+  MutationRequest constraint = make_constraint_request(
+      engine, "constraint-1", ConstraintKind::PlacementScope, {first.rack}, 1);
+  constraint.authority.boot = second.boot;
+  CF_EXPECT_EQ(engine.submit(constraint).reason, RejectionReason::StaleRackBoot);
+
+  MutationRequest supersede = engine.base(MutationKind::SupersedeTopology);
+  supersede.target_topology_epoch = TopologyEpoch::from_raw(2);
+  supersede.authority.boot = second.boot;
+  CF_EXPECT_EQ(engine.submit(supersede).reason, RejectionReason::StaleRackBoot);
+
+  MutationRequest withdraw = rack_scoped(engine, MutationKind::WithdrawEvidence, first);
+  withdraw.authority.boot = second.boot;
+  CF_EXPECT_EQ(engine.submit(withdraw).reason, RejectionReason::StaleRackBoot);
+
+  // A registration by the fenced incarnation creates nothing either.
+  const RackFixture fresh{make_rack("rack-c"), make_publisher("publisher-3"), second.boot,
+                          RackGeneration::from_raw(1), PublicationGeneration::from_raw(1)};
+  CF_EXPECT_EQ(
+      engine.submit(rack_scoped(engine, MutationKind::RegisterRackPublisher, fresh)).reason,
+      RejectionReason::StaleRackBoot);
+
+  const std::string difference = describe_difference(engine.state(), before);
+  if (!difference.empty()) {
+    CF_FAIL("a fenced incarnation changed canonical state: " + difference);
+  }
+}
+
+CF_TEST(mutation_rack_is_not_taken_over_by_another_incarnation_or_publisher) {
+  Engine engine;
+  declare_cluster(engine);
+  const RackFixture owner = add_rack(engine, "rack-a", "publisher-1", "boot-1", 1, 1);
+
+  // A recovery may not take a rack from the incarnation that currently
+  // publishes it.
+  RackFixture intruder = owner;
+  intruder.boot = make_boot("boot-9");
+  intruder.publication = PublicationGeneration::from_raw(2);
+  MutationRequest recover = rack_scoped(engine, MutationKind::RecoverRack, intruder);
+  recover.rack_reference = make_reference(intruder, recover.evidence);
+  const MutationResult live = engine.submit(recover);
+  CF_EXPECT_EQ(live.outcome, MutationOutcome::Rejected);
+  CF_EXPECT_EQ(live.reason, RejectionReason::NotAuthorized);
+  CF_EXPECT_EQ(engine.state().racks.at(owner.rack).reference.boot, owner.boot);
+
+  // Once its incarnation is fenced the rack is not authoritative, and it still
+  // belongs to its publisher: another publisher can take it neither by a
+  // recovery nor by republishing the same content.
+  fence_and_drain(engine, owner.boot);
+  CF_EXPECT(!engine.state().racks.at(owner.rack).authoritative_current);
+
+  RackFixture other_publisher = intruder;
+  other_publisher.publisher = make_publisher("publisher-2");
+  MutationRequest foreign = rack_scoped(engine, MutationKind::RecoverRack, other_publisher);
+  foreign.rack_reference = make_reference(other_publisher, foreign.evidence);
+  CF_EXPECT_EQ(engine.submit(foreign).reason, RejectionReason::NotAuthorized);
+
+  MutationRequest republish = make_add_rack_request(engine, intruder);
+  republish.rack_reference.publisher = make_publisher("publisher-2");
+  CF_EXPECT_EQ(engine.submit(republish).reason, RejectionReason::NotAuthorized);
+  CF_EXPECT_EQ(*engine.state().racks.at(owner.rack).reference.publisher, owner.publisher);
+
+  // The owning publisher recovers the rack under a fresh incarnation.
+  MutationRequest rightful = rack_scoped(engine, MutationKind::RecoverRack, intruder);
+  rightful.rack_reference = make_reference(intruder, rightful.evidence);
+  CF_EXPECT_EQ(engine.submit(rightful).outcome, MutationOutcome::Accepted);
+  CF_EXPECT(engine.state().racks.at(owner.rack).authoritative_current);
+  CF_EXPECT_EQ(engine.state().racks.at(owner.rack).reference.boot, intruder.boot);
+}
+
+CF_TEST(mutation_fence_stands_when_persistence_fails) {
+  FailingStore store;
+  Engine engine(kMaxRacksPerCluster, &store);
+  declare_cluster(engine);
+  const RackFixture fixture = add_rack(engine, "rack-a", "publisher-1", "boot-1", 1, 1);
+  CF_EXPECT(engine.state().racks.at(fixture.rack).authoritative_current);
+
+  // Every save from the next one onwards fails: the fence cannot be made
+  // durable. The incarnation is gone all the same.
+  store.fail_from = store.save_calls + 1;
+  fence_and_drain(engine, fixture.boot);
+  {
+    const ClusterState state = engine.state();
+    CF_EXPECT(state.is_boot_fenced(fixture.boot));
+    CF_EXPECT(!state.racks.at(fixture.rack).authoritative_current);
+  }
+  CF_EXPECT(engine.coordinator().invariants().ok());
+
+  MutationRequest health = rack_scoped(engine, MutationKind::PublishHealthCurrentness, fixture);
+  health.authority.publication = PublicationGeneration::from_raw(2);
+  health.health = HealthState::Healthy;
+  CF_EXPECT_EQ(engine.submit(health).reason, RejectionReason::StaleRackBoot);
+
+  // The next successful commit makes the fence durable.
+  store.fail_from = 0;
+  CF_EXPECT_EQ(engine.submit(engine.base(MutationKind::PublishSnapshot)).outcome,
+               MutationOutcome::Accepted);
+  CF_EXPECT(store.have_saved);
+  bool durable = false;
+  for (const FencedAuthority& fenced : store.saved.fenced_authorities) {
+    durable = durable || fenced.boot == fixture.boot;
+  }
+  CF_EXPECT(durable);
+}
+
 int main() { return cf_test::run("test_mutations"); }
