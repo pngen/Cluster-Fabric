@@ -22,7 +22,9 @@
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #else
@@ -70,10 +72,17 @@ void socket_close(Socket handle) {
 #endif
 }
 
+#if defined(MSG_NOSIGNAL)
+constexpr int kSendFlags = MSG_NOSIGNAL;
+#else
+constexpr int kSendFlags = 0;
+#endif
+
 bool send_all(Socket handle, std::string_view bytes) {
   std::size_t sent = 0;
   while (sent < bytes.size()) {
-    const int chunk = ::send(handle, bytes.data() + sent, static_cast<int>(bytes.size() - sent), 0);
+    const int chunk = ::send(handle, bytes.data() + sent, static_cast<int>(bytes.size() - sent),
+                             kSendFlags);
     if (chunk <= 0) {
       return false;
     }
@@ -223,10 +232,6 @@ bool parse_u64(const std::string& text, std::uint64_t& out) {
 bool parse_options(int argc, char** argv, Options& options) {
   for (int i = 1; i < argc; ++i) {
     const std::string_view arg = argv[i];
-    if (arg == "--help" || arg == "-h") {
-      usage();
-      return false;
-    }
     if (arg == "--json") {
       options.json = true;
       continue;
@@ -383,17 +388,15 @@ int inspect_file(const Options& options) {
   return 0;
 }
 
-int inspect_coordinator(const Options& options) {
+/// Connects and exchanges the handshake. On success the caller owns the socket,
+/// whether or not the coordinator accepted.
+bool open_session(const Options& options, const cluster_fabric::ClusterId& cluster, Socket& handle,
+                  cluster_fabric::HelloAckMessage& ack) {
   using namespace cluster_fabric;
-
-  if (!socket_start()) {
-    std::cerr << "socket library initialization failed\n";
-    return 4;
-  }
-  const Socket handle = ::socket(AF_INET, SOCK_STREAM, 0);
+  handle = ::socket(AF_INET, SOCK_STREAM, 0);
   if (handle == kNoSocket) {
     std::cerr << "socket creation failed\n";
-    return 4;
+    return false;
   }
   sockaddr_in address;
   std::memset(&address, 0, sizeof(address));
@@ -403,11 +406,11 @@ int inspect_coordinator(const Options& options) {
       ::connect(handle, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0) {
     std::cerr << "connect to " << options.host << ":" << options.port << " failed\n";
     socket_close(handle);
-    return 4;
+    return false;
   }
 
   HelloMessage hello;
-  hello.cluster = ClusterId::parse("cluster-fabric-inspect").value();
+  hello.cluster = cluster;
   hello.boot = make_rack_agent_boot_id("inspect");
   hello.role = "inspector";
   hello.build = version_banner();
@@ -417,15 +420,44 @@ int inspect_coordinator(const Options& options) {
                 response)) {
     std::cerr << "handshake failed: " << response.error.message << "\n";
     socket_close(handle);
+    return false;
+  }
+  if (!decode_hello_ack(response.payload, ack).ok()) {
+    std::cerr << "handshake failed: the acknowledgement is malformed\n";
+    socket_close(handle);
+    return false;
+  }
+  return true;
+}
+
+int inspect_coordinator(const Options& options) {
+  using namespace cluster_fabric;
+
+  if (!socket_start()) {
+    std::cerr << "socket library initialization failed\n";
     return 4;
   }
+  // The inspector does not know which cluster the coordinator serves. A refused
+  // handshake names it, and the second attempt asks for that one.
+  Socket handle = kNoSocket;
   HelloAckMessage ack;
-  if (!decode_hello_ack(response.payload, ack).ok() || !ack.accepted) {
+  if (!open_session(options, ClusterId::parse("cluster-fabric-inspect").value(), handle, ack)) {
+    return 4;
+  }
+  if (!ack.accepted && ack.reason == RejectionReason::WrongCluster && ack.cluster.known()) {
+    const ClusterId served = ack.cluster;
+    socket_close(handle);
+    if (!open_session(options, served, handle, ack)) {
+      return 4;
+    }
+  }
+  if (!ack.accepted) {
     std::cerr << "handshake rejected: " << to_string(ack.reason) << " " << ack.detail << "\n";
     socket_close(handle);
     return 4;
   }
 
+  Frame response;
   SnapshotRequestMessage request;
   request.cluster = ack.cluster;
   if (!exchange(handle, MessageType::SnapshotRequest, 2, encode_snapshot_request(request),
@@ -445,12 +477,16 @@ int inspect_coordinator(const Options& options) {
   ValidateSnapshotRequestMessage validate_request;
   validate_request.view = snapshot.view;
   ValidateSnapshotResponseMessage validation;
-  if (exchange(handle, MessageType::ValidateSnapshotRequest, 3,
+  const bool validated =
+      exchange(handle, MessageType::ValidateSnapshotRequest, 3,
                encode_validate_request(validate_request), MessageType::ValidateSnapshotResponse,
-               response)) {
-    (void)decode_validate_response(response.payload, validation);
-  }
+               response) &&
+      decode_validate_response(response.payload, validation).ok();
   socket_close(handle);
+  if (!validated) {
+    std::cerr << "snapshot validation failed: " << response.error.message << "\n";
+    return 4;
+  }
 
   const SnapshotView& view = snapshot.view;
   if (options.json) {
@@ -519,6 +555,13 @@ int inspect_coordinator(const Options& options) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  for (int i = 1; i < argc; ++i) {
+    const std::string_view arg = argv[i];
+    if (arg == "--help" || arg == "-h") {
+      usage();
+      return 0;
+    }
+  }
   Options options;
   if (!parse_options(argc, argv, options)) {
     usage();

@@ -294,6 +294,16 @@ CapacityAggregate aggregate_capacity(const ClusterState& state, const CapacityDo
     return result;
   }
   const CapacityDomain& record = it->second;
+  if (domain_needs_revalidation(record.header)) {
+    result.status = CapacityAggregateStatus::RevalidationRequired;
+    result.reason = "capacity_domain_requires_revalidation";
+    return result;
+  }
+  if (record.header.evidence.freshness == Freshness::Stale) {
+    result.status = CapacityAggregateStatus::IncompleteEvidence;
+    result.reason = "capacity_domain_evidence_stale";
+    return result;
+  }
 
   bool found_any = false;
   bool any_unknown_value = false;
@@ -325,7 +335,8 @@ CapacityAggregate aggregate_capacity(const ClusterState& state, const CapacityDo
     } else {
       aggregated_unset = true;
     }
-    if (!quantity.value.has_value()) {
+    if (!quantity.value.has_value() || quantity.provenance == EvidenceProvenance::Unknown) {
+      // A number without any provenance is not a known quantity.
       any_unknown_value = true;
       continue;
     }
@@ -394,6 +405,9 @@ DomainIndependence failure_domain_independence(const ClusterState& state,
   bool rhs_has_current = false;
   bool revalidation = false;
   bool shared = false;
+  // A domain that lists both racks but is no longer current is not evidence that
+  // they share fate. It is no evidence of the opposite either.
+  bool undecided = false;
 
   for (const FailureDomainId& id : indexes.failure_domains_of(lhs)) {
     const auto domain_it = state.failure_domains.find(id);
@@ -408,11 +422,12 @@ DomainIndependence failure_domain_independence(const ClusterState& state,
       revalidation = true;
       continue;
     }
-    if (!domain_is_current(domain.header)) {
-      continue;
-    }
     const bool in_lhs = std::binary_search(domain.racks.begin(), domain.racks.end(), lhs);
     const bool in_rhs = std::binary_search(domain.racks.begin(), domain.racks.end(), rhs);
+    if (!domain_is_current(domain.header)) {
+      undecided = undecided || (in_lhs && in_rhs);
+      continue;
+    }
     if (in_lhs) {
       lhs_has_current = true;
     }
@@ -437,11 +452,12 @@ DomainIndependence failure_domain_independence(const ClusterState& state,
       revalidation = true;
       continue;
     }
-    if (!domain_is_current(domain.header)) {
-      continue;
-    }
     const bool in_lhs = std::binary_search(domain.racks.begin(), domain.racks.end(), lhs);
     const bool in_rhs = std::binary_search(domain.racks.begin(), domain.racks.end(), rhs);
+    if (!domain_is_current(domain.header)) {
+      undecided = undecided || (in_lhs && in_rhs);
+      continue;
+    }
     if (in_rhs) {
       rhs_has_current = true;
     }
@@ -459,7 +475,7 @@ DomainIndependence failure_domain_independence(const ClusterState& state,
   if (revalidation) {
     return DomainIndependence::RevalidationRequired;
   }
-  if (lhs_has_current && rhs_has_current) {
+  if (lhs_has_current && rhs_has_current && !undecided) {
     return DomainIndependence::Independent;
   }
   return DomainIndependence::Unknown;
@@ -604,6 +620,14 @@ ReadinessEvaluation evaluate_readiness(const ClusterState& state) {
     }
   }
 
+  if (!contract.allow_degraded) {
+    for (const auto& entry : state.racks) {
+      if (entry.second.membership == RackMembershipState::Unavailable) {
+        add_blocker(evaluation, "unavailable_rack", "rack/" + entry.first.value(),
+                    "rack is out of service and the contract forbids degraded elements");
+      }
+    }
+  }
   if (any_revalidation && !contract.allow_degraded) {
     revalidation_is_required_element = true;
   }

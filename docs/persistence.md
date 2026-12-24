@@ -266,7 +266,7 @@ The full recovery sequence is described in [architecture.md](architecture.md).
 | Domains and constraints | Restored with evidence refreshed against the current clock, so a time-to-live that has elapsed becomes `STALE`. |
 | Retired racks, withdrawn racks, fenced authorities | Restored; they are declarations, not observations. |
 | Coordinator epoch | The recorded `last_coordinator_epoch` plus one. |
-| Lifecycle | Recomputed by `evaluate_readiness()` over the recovered state. |
+| Lifecycle | Recomputed by `evaluate_readiness()` over the recovered state. `RETIRED` and `RETIRING` are declarations and stay. |
 | `RecoveryReport` | Counts, previous and current coordinator epoch, whether the epoch advanced, and whether revalidation is required; notes are sorted. |
 
 A recovered rack therefore stays in the cluster as a member with a known generation, but it is

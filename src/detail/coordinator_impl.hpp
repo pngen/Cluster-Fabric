@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -68,7 +69,9 @@ struct RequestSlot {
 };
 
 struct QueueItem {
-  enum class Kind { Mutation, Fence, Stop } kind = Kind::Mutation;
+  /// Fence is permanent. EvidenceStale only ages the evidence of a closed
+  /// session: the incarnation may come back (fence_on_disconnect = false).
+  enum class Kind { Mutation, Fence, EvidenceStale, Stop } kind = Kind::Mutation;
   MutationRequest request;
   std::shared_ptr<RequestSlot> slot;
   RackAgentBootId fence_boot;
@@ -83,7 +86,9 @@ struct Session {
   std::vector<RackId> racks;
   std::atomic<bool> stop{false};
   std::mutex write_mutex;
-  std::thread thread;
+  /// Guards the lifetime of the handle: stop() may shut it down while the
+  /// session worker closes it. Never held across a read or a write.
+  std::mutex handle_mutex;
 };
 
 /// Undo journal used by the commit path. Records the prior value of every
@@ -134,6 +139,7 @@ class StateJournal {
 ///   sessions_mutex guards the session registry only. Sessions are joined
 ///                  after the registry lock is released.
 ///   write_mutex    per session, guards that session's socket writes only.
+///   lifecycle_mutex serializes start() and stop(). Always taken first.
 /// Lock order where more than one is held: state_mutex is always taken last
 /// and never while queue_mutex or sessions_mutex is held.
 struct ClusterCoordinator::Impl {
@@ -150,6 +156,11 @@ struct ClusterCoordinator::Impl {
   bool indexes_valid = false;
   std::uint64_t state_version = 0;
   std::uint64_t indexes_version = 0;
+  /// No recorded evidence outlives its time-to-live before this instant. Zero
+  /// forces a scan.
+  std::int64_t next_expiry_millis = 0;
+
+  std::mutex lifecycle_mutex;
 
   /// Request queue.
   std::mutex queue_mutex;
@@ -201,6 +212,7 @@ struct ClusterCoordinator::Impl {
   template <class Body>
   decltype(auto) with_state(Body&& body) {
     std::lock_guard<std::mutex> lock(state_mutex);
+    expire_evidence(now());
     if (!indexes_valid || indexes_version != state_version) {
       indexes.rebuild(canonical);
       indexes_version = state_version;
@@ -215,19 +227,35 @@ struct ClusterCoordinator::Impl {
   /// Commit path. Called only by the commit thread.
   void run_commit();
   [[nodiscard]] MutationResult apply_and_commit(const MutationRequest& request);
-  void apply_fence(const RackAgentBootId& boot, std::string_view reason);
+  /// Takes the evidence of one incarnation out of authority. p permanent also
+  /// fences the incarnation itself.
+  void release_evidence(const RackAgentBootId& boot, std::string_view reason, bool permanent);
+
+  /// Evidence whose time-to-live has elapsed is no longer a statement about the
+  /// present. Called with state_mutex held before canonical state is read or
+  /// changed.
+  void expire_evidence(Timestamp at);
+  /// Lowers next_expiry_millis for evidence that has just been recorded.
+  void note_expiry(const EvidenceStamp& stamp) noexcept;
 
   void run_accept();
   void run_session(const std::shared_ptr<detail::Session>& session);
+  void serve_session(const std::shared_ptr<detail::Session>& session);
   /// Writes one frame. The result is deliberately not [[nodiscard]]: a
   /// session's read loop is driven by socket state, and a failed write ends
   /// the session on the next read.
   bool send_frame(detail::Session& session, MessageType type, std::uint64_t sequence,
                   const std::string& payload);
   void detach_session(std::uint64_t id);
+  [[nodiscard]] bool claim_boot(detail::Session& session, const RackAgentBootId& boot);
   void close_all_sessions();
 
-  [[nodiscard]] bool load_durable_state();
+  /// The frame payload bound this coordinator really applies.
+  [[nodiscard]] std::uint32_t effective_max_payload() const noexcept;
+
+  /// Loads durable state. A structured error means that serving would overwrite
+  /// or contradict what is stored, so the coordinator must not start.
+  [[nodiscard]] StructuredError load_durable_state();
   [[nodiscard]] bool persist_now(MutationResult& result);
   void touch_state();
 

@@ -11,8 +11,10 @@
 // and no half-created domain can ever become authoritative.
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <string>
 #include <string_view>
@@ -124,6 +126,13 @@ void StateJournal::rollback() {
   return kUnknown;
 }
 
+/// Stands for "no process incarnation" in the container, where every rack record
+/// carries a valid boot identity.
+[[nodiscard]] const RackAgentBootId& unknown_boot() {
+  static const RackAgentBootId kUnknown = RackAgentBootId::parse("cluster-fabric-unknown").value();
+  return kUnknown;
+}
+
 PersistedState to_persisted_state(const ClusterState& state) {
   PersistedState persisted;
   persisted.id = state.id;
@@ -153,7 +162,8 @@ PersistedState to_persisted_state(const ClusterState& state) {
     rack.membership = entry.second.membership;
     rack.publisher = entry.second.reference.publisher.value_or(unknown_publisher());
     rack.last_accepted_publication = entry.second.reference.publication;
-    rack.last_boot = entry.second.reference.boot;
+    rack.last_boot = entry.second.reference.boot.known() ? entry.second.reference.boot
+                                                         : unknown_boot();
     rack.composition = entry.second.reference.composition;
     rack.endpoints = entry.second.reference.endpoints;
     rack.failure_domain_hints = entry.second.reference.failure_domain_hints;
@@ -223,6 +233,23 @@ ClusterState from_persisted_state(const PersistedState& persisted, CoordinatorEp
   state.retired_racks = persisted.retired_racks;
   state.withdrawn_racks = persisted.withdrawn_racks;
   state.fenced_authorities = persisted.fenced_authorities;
+  // Retirement is a declaration: only an active lifecycle is recomputed below.
+  state.lifecycle = persisted.lifecycle;
+
+  const auto fence_recovered = [&state, &report, now](const RackAgentBootId& boot,
+                                                      const RackId& rack) {
+    if (std::any_of(state.fenced_authorities.begin(), state.fenced_authorities.end(),
+                    [&boot](const FencedAuthority& fenced) { return fenced.boot == boot; })) {
+      return;
+    }
+    FencedAuthority fenced;
+    fenced.boot = boot;
+    fenced.rack = rack;
+    fenced.reason = "coordinator_restart";
+    fenced.fenced_at = now;
+    state.fenced_authorities.push_back(std::move(fenced));
+    ++report.fenced_recovered;
+  };
 
   for (const PersistedState::DurableRack& rack : persisted.racks) {
     RackRecord record;
@@ -239,7 +266,8 @@ ClusterState from_persisted_state(const PersistedState& persisted, CoordinatorEp
     record.reference.evidence.ttl_millis = 0;
     record.reference.publisher = rack.publisher;
     record.reference.publication = rack.last_accepted_publication;
-    record.reference.boot = rack.last_boot;
+    const bool named_boot = rack.last_boot != unknown_boot();
+    record.reference.boot = named_boot ? rack.last_boot : RackAgentBootId{};
     record.reference.cluster_epoch = persisted.epoch;
     record.reference.coordinator_epoch = coordinator_epoch;
     record.reference.health = HealthState::Unknown;
@@ -248,24 +276,21 @@ ClusterState from_persisted_state(const PersistedState& persisted, CoordinatorEp
     record.membership_generation = rack.membership_generation;
     record.accepted_at_generation = persisted.generation;
     record.membership_evidence.provenance = EvidenceProvenance::Reconstructed;
-    record.membership_evidence.observed_at = now;
+    // This instant is what the container stores as declared_at.
+    record.membership_evidence.observed_at = rack.declared_at;
     record.membership_evidence.freshness = Freshness::RevalidationRequired;
     record.authoritative_current = false;
     record.non_authoritative_reason = "recovered_state_requires_revalidation";
     state.racks.insert_or_assign(rack.rack, std::move(record));
     ++report.racks_recovered;
 
-    const bool already_fenced =
-        std::any_of(state.fenced_authorities.begin(), state.fenced_authorities.end(),
-                    [&rack](const FencedAuthority& fenced) { return fenced.boot == rack.last_boot; });
-    if (!already_fenced) {
-      FencedAuthority fenced;
-      fenced.boot = rack.last_boot;
-      fenced.rack = rack.rack;
-      fenced.reason = "coordinator_restart";
-      fenced.fenced_at = now;
-      state.fenced_authorities.push_back(std::move(fenced));
-      ++report.fenced_recovered;
+    if (named_boot) {
+      fence_recovered(rack.last_boot, rack.rack);
+    }
+  }
+  for (const InterRackLink& link : persisted.links) {
+    if (link.boot.has_value()) {
+      fence_recovered(*link.boot, link.source);
     }
   }
   std::sort(state.fenced_authorities.begin(), state.fenced_authorities.end(),
@@ -420,6 +445,66 @@ void sort_unique_ids(std::vector<FailureDomainId>& ids) {
   ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
 }
 
+/// Evidence as this coordinator accepts it. Freshness is classified against the
+/// coordinator clock: a publisher states when it observed, not whether that is
+/// still current. A live observation that declares no time-to-live gets the
+/// configured default; a declaration (p live is false) does not expire by default.
+[[nodiscard]] EvidenceStamp admitted(const ApplyContext& ctx, EvidenceStamp stamp, bool live) {
+  if (live && stamp.ttl_millis <= 0) {
+    stamp.ttl_millis = (std::max)(ctx.config.default_ttl_millis, std::int64_t{0});
+  }
+  stamp.refresh(ctx.now);
+  return stamp;
+}
+
+/// True when republishing the same content carries a newer observation than the
+/// recorded one, or revives evidence that is no longer fresh.
+[[nodiscard]] bool renews(const EvidenceStamp& incoming, const EvidenceStamp& recorded) noexcept {
+  if (incoming.freshness != Freshness::Fresh) {
+    return false;
+  }
+  return recorded.freshness != Freshness::Fresh || incoming.observed_at > recorded.observed_at;
+}
+
+/// Records which incarnation published. The publication counter of one
+/// incarnation never moves backwards.
+void accept_publication(RackReference& reference, const RackAgentBootId& boot,
+                        PublicationGeneration publication) {
+  if (reference.boot != boot || publication.value() > reference.publication.value()) {
+    reference.publication = publication;
+  }
+  reference.boot = boot;
+}
+
+/// Decides whether a record is authoritative current after its evidence changed.
+/// Evidence never decides membership: a rack that is only registered, or that was
+/// taken out of service, stays out of the current composition.
+void settle_currentness(const ApplyContext& ctx, RackRecord& record) {
+  if (record.membership != RackMembershipState::Active) {
+    record.authoritative_current = false;
+    return;
+  }
+  if (ctx.state.is_boot_fenced(record.reference.boot)) {
+    record.authoritative_current = false;
+    record.reference.currentness = RackCurrentness::RevalidationRequired;
+    record.non_authoritative_reason = "boot_fenced";
+    return;
+  }
+  record.reference.currentness = RackCurrentness::Current;
+  record.authoritative_current = record.reference.evidence.is_current();
+  record.non_authoritative_reason =
+      record.authoritative_current ? std::string() : std::string("evidence_not_current");
+}
+
+/// Structural rules for a reference that did not arrive through ADD_RACK. Its
+/// evidence is judged separately.
+[[nodiscard]] RackReferenceValidation validate_stored_reference(RackReference reference) {
+  if (reference.evidence.provenance == EvidenceProvenance::Unknown) {
+    reference.evidence.provenance = EvidenceProvenance::Reported;
+  }
+  return validate_rack_reference(reference);
+}
+
 /// Normalizes a reference by clearing every purely dynamic field so two
 /// publications can be compared on authoritative content alone.
 [[nodiscard]] RackReference normalized_for_compare(const RackReference& reference) {
@@ -490,6 +575,16 @@ void sort_unique_ids(std::vector<FailureDomainId>& ids) {
     }
   }
   if (request.kind == MutationKind::DeclareCluster) {
+    // A declaration names the cluster this coordinator serves: the declared one,
+    // or the configured one before the first declaration. Only a coordinator that
+    // was configured without an identity takes it from the declaration.
+    const ClusterId& served = ctx.state.epoch.known() ? ctx.state.id : ctx.config.cluster;
+    if (served.known() && request.cluster != served) {
+      return reject_with(RejectionReason::WrongCluster, ErrorStage::ValidateAuthority,
+                         "cluster/" + request.cluster.value(),
+                         "declaration names cluster " + request.cluster.value() +
+                             " but this coordinator serves " + served.value());
+    }
     if (ctx.state.epoch.known() &&
         request.authority.cluster_epoch != ctx.state.epoch) {
       return reject_with(RejectionReason::StaleClusterEpoch, ErrorStage::ValidateGeneration,
@@ -497,6 +592,21 @@ void sort_unique_ids(std::vector<FailureDomainId>& ids) {
                          "declaration carries cluster epoch " +
                              request.authority.cluster_epoch.str() + " but the authoritative "
                              "epoch is " + ctx.state.epoch.str());
+    }
+    // The first declaration establishes the coordinator epoch its author works
+    // under. Afterwards a declaration is a mutation like any other.
+    if (ctx.state.epoch.known() && request.authority.coordinator_epoch.known() &&
+        request.authority.coordinator_epoch != ctx.state.coordinator_epoch) {
+      return reject_with(RejectionReason::StaleCoordinatorEpoch, ErrorStage::ValidateGeneration,
+                         "cluster",
+                         "declaration carries coordinator epoch " +
+                             request.authority.coordinator_epoch.str() +
+                             " but the authoritative epoch is " +
+                             ctx.state.coordinator_epoch.str());
+    }
+    if (ctx.state.epoch.known() && !accepts_mutations(ctx.state.lifecycle)) {
+      return reject_with(RejectionReason::Retired, ErrorStage::ValidateAuthority, "cluster",
+                         "cluster is RETIRED and cannot be declared again");
     }
     return gate_ok();
   }
@@ -517,11 +627,21 @@ void sort_unique_ids(std::vector<FailureDomainId>& ids) {
     return reject_with(RejectionReason::Retired, ErrorStage::ValidateAuthority, "cluster",
                        "cluster is RETIRED and accepts no further mutations");
   }
+  // A request that names a topology epoch was authored against it.
+  if (request.authority.topology_epoch.known() &&
+      request.authority.topology_epoch != ctx.state.topology_epoch) {
+    return reject_with(RejectionReason::StaleTopologyEpoch, ErrorStage::ValidateGeneration,
+                       "topology",
+                       "request carries topology epoch " + request.authority.topology_epoch.str() +
+                           " but the authoritative epoch is " + ctx.state.topology_epoch.str());
+  }
   return gate_ok();
 }
 
-[[nodiscard]] MutationResult validate_boot(const ApplyContext& ctx, const MutationRequest& request,
-                                           const RackId& rack) {
+/// Fencing and ownership of one rack for the incarnation that authored the
+/// request.
+[[nodiscard]] MutationResult validate_owner(const ApplyContext& ctx, const MutationRequest& request,
+                                            const RackId& rack) {
   if (!request.authority.boot.has_value()) {
     return gate_ok();
   }
@@ -543,13 +663,41 @@ void sort_unique_ids(std::vector<FailureDomainId>& ids) {
                        "rack is currently published by process incarnation " +
                            record.reference.boot.value());
   }
-  if (request.authority.publisher.has_value() && record.reference.publisher.has_value() &&
-      *request.authority.publisher != *record.reference.publisher) {
-    return reject_with(RejectionReason::NotAuthorized, ErrorStage::ValidateAuthority,
+  if (record.reference.publisher.has_value()) {
+    const std::optional<RackPublisherId>& claimed = request.authority.publisher.has_value()
+                                                        ? request.authority.publisher
+                                                        : request.rack_reference.publisher;
+    if (!claimed.has_value() || *claimed != *record.reference.publisher) {
+      return reject_with(RejectionReason::NotAuthorized, ErrorStage::ValidateAuthority,
+                         "rack/" + rack.value(),
+                         "publisher " + (claimed.has_value() ? claimed->value()
+                                                             : std::string("<absent>")) +
+                             " does not own this rack; owner is " +
+                             record.reference.publisher->value());
+    }
+  }
+  return gate_ok();
+}
+
+/// validate_owner, then the replay rule of the publication counter.
+[[nodiscard]] MutationResult validate_boot(const ApplyContext& ctx, const MutationRequest& request,
+                                           const RackId& rack) {
+  MutationResult owner = validate_owner(ctx, request, rack);
+  if (!owner.accepted() || !request.authority.boot.has_value()) {
+    return owner;
+  }
+  const RackAgentBootId& boot = *request.authority.boot;
+  const auto it = ctx.state.racks.find(rack);
+  if (it == ctx.state.racks.end()) {
+    return owner;
+  }
+  const RackRecord& record = it->second;
+  if (record.reference.boot == boot && !request.authority.publication.known() &&
+      record.reference.publication.known()) {
+    return reject_with(RejectionReason::StalePublication, ErrorStage::ValidateGeneration,
                        "rack/" + rack.value(),
-                       "publisher " + request.authority.publisher->value() +
-                           " does not own this rack; owner is " +
-                           record.reference.publisher->value());
+                       "request carries no publication counter, so it cannot be told from a replay",
+                       "stale_publication");
   }
   if (record.reference.boot == boot && request.authority.publication.known() &&
       request.authority.publication.value() <= record.reference.publication.value()) {
@@ -632,7 +780,7 @@ void sort_unique_ids(std::vector<FailureDomainId>& ids) {
   record.reference.rack_lifecycle = request.rack_reference.rack_lifecycle;
   record.reference.currentness = RackCurrentness::Unknown;
   record.reference.composition = request.rack_reference.composition;
-  record.reference.evidence = request.evidence;
+  record.reference.evidence = admitted(ctx, request.evidence, true);
   record.reference.publisher = request.authority.publisher;
   record.reference.publication = request.authority.publication;
   record.reference.boot = request.authority.boot.value_or(request.rack_reference.boot);
@@ -642,9 +790,15 @@ void sort_unique_ids(std::vector<FailureDomainId>& ids) {
   record.membership = RackMembershipState::Unknown;
   record.membership_generation = ctx.state.membership_generation;
   record.accepted_at_generation = ctx.state.generation;
-  record.membership_evidence = request.evidence;
+  record.membership_evidence = record.reference.evidence;
   record.authoritative_current = false;
   record.non_authoritative_reason = "registered_but_not_admitted";
+  record.reference = canonicalize(std::move(record.reference));
+  const RackReferenceValidation validation = validate_stored_reference(record.reference);
+  if (!validation.ok()) {
+    return reject_with(RejectionReason::Malformed, ErrorStage::ValidateReference,
+                       validation.subject, validation.detail);
+  }
 
   ctx.journal.record_rack(rack);
   ctx.state.racks.insert_or_assign(rack, std::move(record));
@@ -660,6 +814,27 @@ void sort_unique_ids(std::vector<FailureDomainId>& ids) {
                        validation.subject, validation.detail);
   }
   const RackId& rack = incoming.rack;
+  if (request.authority.rack.has_value() && *request.authority.rack != rack) {
+    return reject_with(RejectionReason::NotAuthorized, ErrorStage::ValidateAuthority,
+                       "rack/" + rack.value(),
+                       "request is scoped to rack " + request.authority.rack->value() +
+                           " but publishes rack " + rack.value(),
+                       "rack_scope_mismatch");
+  }
+  // One publication, one counter: the counter that is checked for replay must be
+  // the one that is recorded.
+  if (request.authority.publication.known() && incoming.publication.known() &&
+      request.authority.publication != incoming.publication) {
+    return reject_with(RejectionReason::Malformed, ErrorStage::ValidateReference,
+                       "rack/" + rack.value(),
+                       "request carries publication " + request.authority.publication.str() +
+                           " but its reference carries " + incoming.publication.str(),
+                       "publication_mismatch");
+  }
+  if (request.authority.publication.known()) {
+    incoming.publication = request.authority.publication;
+  }
+  incoming.evidence = admitted(ctx, incoming.evidence, true);
   if (ctx.state.is_rack_retired(rack)) {
     return reject_with(RejectionReason::Retired, ErrorStage::ValidateReference, "rack/" + rack.value(),
                        "rack identity is retired and cannot be re-admitted");
@@ -769,20 +944,18 @@ void sort_unique_ids(std::vector<FailureDomainId>& ids) {
   const bool membership_changed =
       new_record || record.membership != RackMembershipState::Active;
 
+  const PublicationGeneration accepted_publication = record.reference.publication;
+  const bool same_incarnation = !new_record && record.reference.boot == incoming.boot;
   record.reference = incoming;
+  if (same_incarnation && accepted_publication > record.reference.publication) {
+    record.reference.publication = accepted_publication;
+  }
   record.reference.cluster_epoch = ctx.state.epoch;
   record.reference.coordinator_epoch = ctx.state.coordinator_epoch;
-  record.reference.currentness = RackCurrentness::Current;
-  if (record.reference.evidence.freshness == Freshness::Unknown &&
-      record.reference.evidence.observed_at.known()) {
-    record.reference.evidence.refresh(ctx.now);
-  }
   record.membership = RackMembershipState::Active;
   record.accepted_at_generation = ctx.state.generation;
   record.membership_evidence = record.reference.evidence;
-  record.authoritative_current = record.reference.evidence.is_current();
-  record.non_authoritative_reason =
-      record.authoritative_current ? std::string() : std::string("evidence_not_current");
+  settle_currentness(ctx, record);
   if (membership_changed || generation_advanced) {
     if (!bump(ctx.state.membership_generation)) {
       return reject_with(RejectionReason::LimitExceeded, ErrorStage::Commit, "cluster",
@@ -819,6 +992,11 @@ void sort_unique_ids(std::vector<FailureDomainId>& ids) {
   if (!boot_result.accepted()) {
     return boot_result;
   }
+  if (ctx.state.is_rack_retired(rack_id)) {
+    return reject_with(RejectionReason::Retired, ErrorStage::ValidateReference,
+                       "rack/" + rack_id.value(),
+                       "rack identity is retired and its generation can no longer advance");
+  }
   const RackGeneration current = it->second.reference.generation;
   if (request.expected_rack_generation.has_value() &&
       *request.expected_rack_generation != current) {
@@ -851,18 +1029,20 @@ void sort_unique_ids(std::vector<FailureDomainId>& ids) {
   if (request.authority.publisher.has_value()) {
     record.reference.publisher = request.authority.publisher;
   }
-  record.reference.publication = request.authority.publication;
-  if (request.authority.boot.has_value()) {
-    record.reference.boot = *request.authority.boot;
-  }
-  record.reference.evidence = request.evidence;
+  accept_publication(record.reference,
+                     request.authority.boot.value_or(RackAgentBootId(record.reference.boot)),
+                     request.authority.publication);
+  record.reference.evidence = admitted(ctx, request.evidence, true);
   record.reference.cluster_epoch = ctx.state.epoch;
   record.reference.coordinator_epoch = ctx.state.coordinator_epoch;
-  record.reference.currentness = RackCurrentness::Current;
   record.accepted_at_generation = ctx.state.generation;
-  record.authoritative_current = record.reference.evidence.is_current();
-  record.non_authoritative_reason =
-      record.authoritative_current ? std::string() : std::string("evidence_not_current");
+  settle_currentness(ctx, record);
+  record.reference = canonicalize(std::move(record.reference));
+  const RackReferenceValidation validation = validate_stored_reference(record.reference);
+  if (!validation.ok()) {
+    return reject_with(RejectionReason::Malformed, ErrorStage::ValidateReference,
+                       validation.subject, validation.detail);
+  }
   if (!bump(ctx.state.membership_generation)) {
     return reject_with(RejectionReason::LimitExceeded, ErrorStage::Commit, "cluster",
                        "membership generation overflow");
@@ -905,7 +1085,10 @@ void sort_unique_ids(std::vector<FailureDomainId>& ids) {
 
   RackRecord record = it->second;
   record.membership = target;
-  record.membership_evidence = request.evidence;
+  record.membership_evidence = admitted(ctx, request.evidence, false);
+  if (request.authority.boot.has_value() && record.reference.boot == *request.authority.boot) {
+    accept_publication(record.reference, *request.authority.boot, request.authority.publication);
+  }
   if (target != RackMembershipState::Active) {
     record.authoritative_current = false;
     record.reference.currentness = RackCurrentness::RevalidationRequired;
@@ -1005,32 +1188,33 @@ void sort_unique_ids(std::vector<FailureDomainId>& ids) {
   RackRecord record = it->second;
   record.reference.rack = rack;
   record.reference.generation = target;
-  if (!request.rack_reference.composition.empty()) {
-    record.reference.composition = request.rack_reference.composition;
+  if (!incoming.composition.empty()) {
+    record.reference.composition = incoming.composition;
   }
-  if (!request.rack_reference.endpoints.empty()) {
-    record.reference.endpoints = request.rack_reference.endpoints;
+  if (!incoming.endpoints.empty()) {
+    record.reference.endpoints = incoming.endpoints;
   }
-  if (!request.rack_reference.failure_domain_hints.empty()) {
-    record.reference.failure_domain_hints = request.rack_reference.failure_domain_hints;
+  if (!incoming.failure_domain_hints.empty()) {
+    record.reference.failure_domain_hints = incoming.failure_domain_hints;
   }
   record.reference.rack_lifecycle = request.rack_reference.rack_lifecycle;
   if (request.authority.publisher.has_value()) {
     record.reference.publisher = request.authority.publisher;
   }
-  record.reference.boot = boot;
-  record.reference.publication = request.authority.publication;
-  record.reference.evidence = request.evidence;
+  accept_publication(record.reference, boot, request.authority.publication);
+  record.reference.evidence = admitted(ctx, request.evidence, true);
   record.reference.cluster_epoch = ctx.state.epoch;
   record.reference.coordinator_epoch = ctx.state.coordinator_epoch;
-  record.reference.currentness = RackCurrentness::Current;
   record.reference.health = request.rack_reference.health;
   record.membership = RackMembershipState::Active;
-  record.membership_evidence = request.evidence;
+  record.membership_evidence = record.reference.evidence;
   record.accepted_at_generation = ctx.state.generation;
-  record.authoritative_current = request.evidence.is_current();
-  record.non_authoritative_reason =
-      record.authoritative_current ? std::string() : std::string("evidence_not_current");
+  settle_currentness(ctx, record);
+  const RackReferenceValidation validation = validate_stored_reference(record.reference);
+  if (!validation.ok()) {
+    return reject_with(RejectionReason::Malformed, ErrorStage::ValidateReference,
+                       validation.subject, validation.detail);
+  }
   if (!bump(ctx.state.membership_generation)) {
     return reject_with(RejectionReason::LimitExceeded, ErrorStage::Commit, "cluster",
                        "membership generation overflow");
@@ -1208,6 +1392,25 @@ template <class Domain>
   return validate_domain_extra(ctx, domain);
 }
 
+/// True when two records declare the same thing. The epochs are stamped by this
+/// coordinator and the evidence says when it was last observed: neither is part of
+/// the declaration.
+template <class Record>
+[[nodiscard]] bool same_declaration(Record lhs, const Record& rhs) {
+  lhs.header.evidence = rhs.header.evidence;
+  lhs.header.cluster_epoch = rhs.header.cluster_epoch;
+  lhs.header.coordinator_epoch = rhs.header.coordinator_epoch;
+  return lhs == rhs;
+}
+
+/// Takes the newer observation of an unchanged declaration into its record.
+template <class Record>
+void renew_header(const ApplyContext& ctx, Record& record, const EvidenceStamp& evidence) {
+  record.header.evidence = evidence;
+  record.header.cluster_epoch = ctx.state.epoch;
+  record.header.coordinator_epoch = ctx.state.coordinator_epoch;
+}
+
 template <class Domain>
 [[nodiscard]] MutationResult publish_domain_record(ApplyContext& ctx, Domain domain) {
   using Traits = DomainTraits<Domain>;
@@ -1218,6 +1421,7 @@ template <class Domain>
     return reject_with(RejectionReason::InvalidDomain, ErrorStage::ValidateReference,
                        Traits::label, "domain identity is empty");
   }
+  domain.header.evidence = admitted(ctx, domain.header.evidence, false);
   MutationResult payload_result = validate_domain_payload(ctx, domain);
   if (!payload_result.accepted()) {
     return payload_result;
@@ -1234,8 +1438,14 @@ template <class Domain>
                          "stale_domain_generation");
     }
     if (domain.header.generation == existing.header.generation) {
-      if (domain == existing) {
-        return accepted_no_change("identical domain publication is idempotent");
+      if (same_declaration(domain, existing)) {
+        if (!renews(domain.header.evidence, existing.header.evidence)) {
+          return accepted_no_change("identical domain publication is idempotent");
+        }
+        ctx.journal.record(Traits::member, domain.id);
+        renew_header(ctx, it->second, domain.header.evidence);
+        ctx.changed = true;
+        return accepted_change();
       }
       return reject_with(RejectionReason::Conflict, ErrorStage::ValidateReference, subject,
                          "publication conflicts with the authoritative record at generation " +
@@ -1273,6 +1483,11 @@ template <class Domain>
   }
   ClusterConstraint constraint = *request.constraint;
   const std::string subject = "constraint/" + constraint.id.value();
+  if (!constraint.id.known()) {
+    return reject_with(RejectionReason::InvalidDomain, ErrorStage::ValidateReference, "constraint",
+                       "constraint identity is empty");
+  }
+  constraint.header.evidence = admitted(ctx, constraint.header.evidence, false);
   if (constraint.racks.size() > kMaxDomainMembers) {
     return reject_with(RejectionReason::LimitExceeded, ErrorStage::ValidateReference, subject,
                        "constraint member count exceeds the configured bound");
@@ -1300,8 +1515,14 @@ template <class Domain>
                          "stale_constraint_generation");
     }
     if (constraint.header.generation == it->second.header.generation) {
-      if (constraint == it->second) {
-        return accepted_no_change("identical constraint publication is idempotent");
+      if (same_declaration(constraint, it->second)) {
+        if (!renews(constraint.header.evidence, it->second.header.evidence)) {
+          return accepted_no_change("identical constraint publication is idempotent");
+        }
+        ctx.journal.record(&ClusterState::constraints, constraint.id);
+        renew_header(ctx, it->second, constraint.header.evidence);
+        ctx.changed = true;
+        return accepted_change();
       }
       return reject_with(RejectionReason::Conflict, ErrorStage::ValidateReference, subject,
                          "constraint publication conflicts at the same generation");
@@ -1324,6 +1545,26 @@ template <class Domain>
 
 // -- topology mutations -----------------------------------------------------
 
+/// A link belongs to the incarnation that published it for as long as its evidence
+/// is current. Operators (requests without a boot identity) may always act.
+[[nodiscard]] bool owned_by_another(const ApplyContext& ctx, const InterRackLink& link,
+                                    const std::optional<RackAgentBootId>& boot) {
+  return boot.has_value() && link.boot.has_value() && *link.boot != *boot &&
+         link.header.evidence.is_current() && !ctx.state.is_boot_fenced(*link.boot);
+}
+
+/// True when both links declare the same relationship. Who observed it last, when,
+/// under which epoch and with which result is observation, not declaration.
+[[nodiscard]] bool same_relationship(InterRackLink lhs, const InterRackLink& rhs) {
+  lhs.reachability = rhs.reachability;
+  lhs.health = rhs.health;
+  lhs.boot = rhs.boot;
+  lhs.publication = rhs.publication;
+  lhs.topology_epoch = rhs.topology_epoch;
+  lhs.topology_generation = rhs.topology_generation;
+  return same_declaration(std::move(lhs), rhs);
+}
+
 [[nodiscard]] MutationResult apply_publish_link(ApplyContext& ctx, const MutationRequest& request) {
   if (!request.link.has_value()) {
     return reject_with(RejectionReason::Malformed, ErrorStage::Decode, "link",
@@ -1331,6 +1572,11 @@ template <class Domain>
   }
   InterRackLink link = *request.link;
   const std::string subject = "link/" + link.id.value();
+  if (!link.id.known()) {
+    return reject_with(RejectionReason::InvalidRelationship, ErrorStage::ValidateReference, "link",
+                       "link identity is empty");
+  }
+  link.header.evidence = admitted(ctx, link.header.evidence, true);
   if (link.source == link.destination) {
     return reject_with(RejectionReason::InvalidRelationship, ErrorStage::ValidateReference, subject,
                        "link connects a rack to itself");
@@ -1389,23 +1635,53 @@ template <class Domain>
                            " is permanently fenced and cannot mutate cluster state");
   }
 
+  if (link.topology_epoch != ctx.state.topology_epoch) {
+    return reject_with(RejectionReason::StaleTopologyEpoch, ErrorStage::ValidateGeneration, subject,
+                       "link carries topology epoch " + link.topology_epoch.str() +
+                           " but the authoritative epoch is " + ctx.state.topology_epoch.str());
+  }
+
   const auto existing = ctx.state.links.find(link.id);
   if (existing != ctx.state.links.end()) {
     const InterRackLink& current = existing->second;
+    if (owned_by_another(ctx, current, request.authority.boot)) {
+      return reject_with(RejectionReason::NotAuthorized, ErrorStage::ValidateAuthority, subject,
+                         "link is currently published by process incarnation " +
+                             current.boot->value());
+    }
     if (link.header.generation.value() < current.header.generation.value()) {
       return reject_with(RejectionReason::StalePublication, ErrorStage::ValidateGeneration, subject,
                          "link generation is older than the authoritative generation",
                          "stale_link_generation");
     }
     if (link.header.generation == current.header.generation) {
-      InterRackLink comparable = link;
-      InterRackLink previous = current;
-      comparable.header.evidence = EvidenceStamp{};
-      previous.header.evidence = EvidenceStamp{};
-      comparable.publication = PublicationGeneration{};
-      previous.publication = PublicationGeneration{};
-      if (comparable == previous) {
-        return accepted_no_change("identical link publication is idempotent");
+      const bool replayed = link.boot == current.boot && link.publication.known() &&
+                            link.publication.value() <= current.publication.value();
+      const bool renewed = !replayed && renews(link.header.evidence, current.header.evidence);
+      const bool same_observation =
+          link.reachability == current.reachability && link.health == current.health;
+      if (same_relationship(link, current) && (renewed || same_observation)) {
+        if (!renewed) {
+          return accepted_no_change("identical link publication is idempotent");
+        }
+        const bool new_epoch = current.topology_epoch != ctx.state.topology_epoch;
+        if (!bump(ctx.state.connectivity_generation) ||
+            (new_epoch && !bump(ctx.state.topology_generation))) {
+          return reject_with(RejectionReason::LimitExceeded, ErrorStage::Commit, subject,
+                             "generation overflow");
+        }
+        ctx.state.topology_record.generation = ctx.state.topology_generation;
+        ctx.journal.record(&ClusterState::links, link.id);
+        InterRackLink& record = existing->second;
+        renew_header(ctx, record, link.header.evidence);
+        record.reachability = link.reachability;
+        record.health = link.health;
+        record.boot = link.boot;
+        record.publication = link.publication;
+        record.topology_epoch = ctx.state.topology_epoch;
+        record.topology_generation = ctx.state.topology_generation;
+        ctx.changed = true;
+        return accepted_change();
       }
       return reject_with(RejectionReason::Conflict, ErrorStage::ValidateReference, subject,
                          "link publication conflicts with the authoritative record at the same "
@@ -1417,11 +1693,6 @@ template <class Domain>
                        "link count would exceed the configured bound");
   }
 
-  if (link.topology_epoch != ctx.state.topology_epoch) {
-    return reject_with(RejectionReason::StaleTopologyEpoch, ErrorStage::ValidateGeneration, subject,
-                       "link carries topology epoch " + link.topology_epoch.str() +
-                           " but the authoritative epoch is " + ctx.state.topology_epoch.str());
-  }
   link.header.cluster_epoch = ctx.state.epoch;
   link.header.coordinator_epoch = ctx.state.coordinator_epoch;
   link.topology_generation = ctx.state.topology_generation;
@@ -1451,6 +1722,11 @@ template <class Domain>
     return accepted_no_change("link is already absent");
   }
   const std::string subject = "link/" + request.link_id->value();
+  if (owned_by_another(ctx, it->second, request.authority.boot)) {
+    return reject_with(RejectionReason::NotAuthorized, ErrorStage::ValidateAuthority, subject,
+                       "link is currently published by process incarnation " +
+                           it->second.boot->value());
+  }
   ctx.journal.record(&ClusterState::links, *request.link_id);
   ctx.state.links.erase(it);
   if (!bump(ctx.state.topology_generation) || !bump(ctx.state.connectivity_generation)) {
@@ -1523,30 +1799,56 @@ template <class Domain>
   if (!boot_result.accepted()) {
     return boot_result;
   }
+  // Evidence belongs to the incarnation the record names. A fresh incarnation
+  // publishes or recovers the rack first.
+  if (request.authority.boot.has_value() && it->second.reference.boot != *request.authority.boot) {
+    return reject_with(RejectionReason::NotAuthorized, ErrorStage::ValidateAuthority,
+                       "rack/" + rack_id.value(),
+                       "rack is recorded under process incarnation " +
+                           it->second.reference.boot.value());
+  }
+  const EvidenceStamp evidence = admitted(ctx, request.evidence, true);
+
+  // Reachability is an observation of links. This publisher observes the links it
+  // published itself: not those of another incarnation, not those of a superseded
+  // topology and not those whose evidence was withdrawn.
+  std::vector<InterRackLinkId> observed;
+  if (request.reachability != Reachability::Unknown) {
+    const std::optional<RackAgentBootId> author =
+        request.authority.boot.has_value() || !it->second.reference.boot.known()
+            ? request.authority.boot
+            : std::optional<RackAgentBootId>(it->second.reference.boot);
+    for (const auto& entry : ctx.state.links) {
+      const InterRackLink& link = entry.second;
+      if ((link.source == rack_id || link.destination == rack_id) && link.boot == author &&
+          link.topology_epoch == ctx.state.topology_epoch &&
+          !link.header.evidence.requires_revalidation() &&
+          (link.reachability != request.reachability || renews(evidence, link.header.evidence))) {
+        observed.push_back(entry.first);
+      }
+    }
+  }
+
   RackRecord record = it->second;
   if (record.reference.health == request.health &&
-      record.reference.evidence.observed_at == request.evidence.observed_at) {
+      record.reference.evidence.observed_at == evidence.observed_at && observed.empty()) {
     return accepted_no_change("health publication is identical");
   }
   record.reference.health = request.health;
-  record.reference.evidence = request.evidence;
-  record.reference.publication = request.authority.publication;
+  record.reference.evidence = evidence;
+  accept_publication(record.reference, RackAgentBootId(record.reference.boot),
+                     request.authority.publication);
   record.reference.coordinator_epoch = ctx.state.coordinator_epoch;
-  record.authoritative_current = request.evidence.is_current();
-  record.non_authoritative_reason =
-      record.authoritative_current ? std::string() : std::string("evidence_not_current");
+  settle_currentness(ctx, record);
   ctx.journal.record_rack(rack_id);
   ctx.state.racks.insert_or_assign(rack_id, std::move(record));
 
-  if (request.reachability != Reachability::Unknown) {
-    for (auto& entry : ctx.state.links) {
-      InterRackLink& link = entry.second;
-      if (link.source != rack_id && link.destination != rack_id) {
-        continue;
-      }
-      ctx.journal.record(&ClusterState::links, entry.first);
+  if (!observed.empty()) {
+    for (const InterRackLinkId& id : observed) {
+      ctx.journal.record(&ClusterState::links, id);
+      InterRackLink& link = ctx.state.links.at(id);
       link.reachability = request.reachability;
-      link.header.evidence = request.evidence;
+      link.header.evidence = evidence;
     }
     if (!bump(ctx.state.connectivity_generation)) {
       return reject_with(RejectionReason::LimitExceeded, ErrorStage::Commit,
@@ -1575,13 +1877,22 @@ template <class Domain>
     return reject_with(RejectionReason::UnknownRack, ErrorStage::ValidateReference,
                        "rack/" + rack_id.value(), "rack is not a member of this cluster");
   }
-  RackRecord record = it->second;
-  record.reference.evidence.mark_revalidation_required();
-  record.reference.currentness = RackCurrentness::RevalidationRequired;
-  record.authoritative_current = false;
-  record.non_authoritative_reason = "evidence_withdrawn";
-  ctx.journal.record_rack(rack_id);
-  ctx.state.racks.insert_or_assign(rack_id, std::move(record));
+  MutationResult owner = validate_owner(ctx, request, rack_id);
+  if (!owner.accepted()) {
+    return owner;
+  }
+  // Reachability is evidence about links: withdrawing it says nothing about the
+  // rack itself.
+  if (selector != "reachability") {
+    RackRecord record = it->second;
+    record.reference.evidence.mark_revalidation_required();
+    record.reference.currentness = RackCurrentness::RevalidationRequired;
+    record.reference.health = HealthState::Unknown;
+    record.authoritative_current = false;
+    record.non_authoritative_reason = "evidence_withdrawn";
+    ctx.journal.record_rack(rack_id);
+    ctx.state.racks.insert_or_assign(rack_id, std::move(record));
+  }
 
   if (selector == "reachability" || selector == "rack_evidence") {
     for (auto& entry : ctx.state.links) {
@@ -1608,14 +1919,37 @@ template <class Domain>
 
 // -- cluster-level mutations ------------------------------------------------
 
+[[nodiscard]] MutationResult apply_retire_cluster(ApplyContext& ctx,
+                                                  const MutationRequest& request);
+
 [[nodiscard]] MutationResult apply_declare_cluster(ApplyContext& ctx, const MutationRequest& request) {
+  const ReadinessContract& contract = request.readiness_contract;
+  if (contract.minimum_current_racks > kMaxRacksPerCluster ||
+      contract.minimum_current_links > kMaxInterRackLinks ||
+      contract.mandatory_racks.size() > kMaxRacksPerCluster) {
+    return reject_with(RejectionReason::LimitExceeded, ErrorStage::ValidateReference, "cluster",
+                       "readiness contract demands more than one cluster can hold",
+                       "readiness_contract_unsatisfiable");
+  }
+  for (const RackId& rack : contract.mandatory_racks) {
+    if (!rack.known()) {
+      return reject_with(RejectionReason::Malformed, ErrorStage::ValidateReference, "cluster",
+                         "readiness contract names an empty mandatory rack identity");
+    }
+  }
   if (ctx.state.epoch.known()) {
-    if (request.readiness_contract == ctx.state.readiness_contract &&
-        request.declared_lifecycle == ctx.state.lifecycle) {
+    if (request.declared_lifecycle == ClusterLifecycle::Retired) {
+      return apply_retire_cluster(ctx, request);
+    }
+    // Every other lifecycle is derived from the evidence. RETIRING is the only one
+    // a declaration can enter or leave.
+    const bool retiring = request.declared_lifecycle == ClusterLifecycle::Retiring;
+    if (contract == ctx.state.readiness_contract &&
+        retiring == (ctx.state.lifecycle == ClusterLifecycle::Retiring)) {
       return accepted_no_change("cluster is already declared with this contract");
     }
     ctx.journal.record_scalars();
-    ctx.state.readiness_contract = request.readiness_contract;
+    ctx.state.readiness_contract = contract;
     ctx.state.lifecycle = request.declared_lifecycle;
     ctx.changed = true;
     return accepted_change();
@@ -1697,8 +2031,12 @@ template <class Domain>
 [[nodiscard]] MutationResult apply_revalidate(ApplyContext& ctx, const MutationRequest& request) {
   std::vector<RackId> candidates = request.racks;
   if (candidates.empty()) {
+    // Every rack of the current composition. A rack that was taken out of service,
+    // retired or never admitted has nothing to revalidate.
     for (const auto& entry : ctx.state.racks) {
-      candidates.push_back(entry.first);
+      if (entry.second.membership == RackMembershipState::Active) {
+        candidates.push_back(entry.first);
+      }
     }
   }
   if (candidates.empty()) {
@@ -1742,6 +2080,7 @@ template <class Domain>
   // apply it in validate_boot once their rack is resolved; a registration that
   // changes nothing is answered by its handler.
   switch (request.kind) {
+    case MutationKind::DeclareCluster:
     case MutationKind::PublishInterRackLink:
     case MutationKind::WithdrawInterRackLink:
     case MutationKind::PublishPlacementDomain:
@@ -1902,20 +2241,100 @@ void ClusterCoordinator::Impl::touch_state() {
   indexes_valid = false;
 }
 
+void ClusterCoordinator::Impl::note_expiry(const EvidenceStamp& stamp) noexcept {
+  if (!stamp.observed_at.known()) {
+    return;
+  }
+  const std::int64_t ttl = stamp.ttl_millis > 0 ? stamp.ttl_millis : config.default_ttl_millis;
+  if (ttl <= 0) {
+    return;
+  }
+  // The first instant at which the stamp is no longer fresh.
+  constexpr std::int64_t kNever = (std::numeric_limits<std::int64_t>::max)();
+  const std::int64_t observed = stamp.observed_at.millis();
+  const std::int64_t instant = observed >= kNever - ttl ? kNever : observed + ttl + 1;
+  next_expiry_millis = (std::min)(next_expiry_millis, instant);
+}
+
+void ClusterCoordinator::Impl::expire_evidence(Timestamp at) {
+  if (at.millis() < next_expiry_millis) {
+    return;
+  }
+  next_expiry_millis = (std::numeric_limits<std::int64_t>::max)();
+  const auto expires = [this, at](EvidenceStamp& stamp) {
+    if (stamp.freshness == Freshness::Fresh) {
+      stamp.refresh(at);
+      if (stamp.freshness != Freshness::Fresh) {
+        return true;
+      }
+      note_expiry(stamp);
+    }
+    return false;
+  };
+  bool racks_changed = false;
+  for (auto& entry : canonical.racks) {
+    RackRecord& record = entry.second;
+    if (!expires(record.reference.evidence)) {
+      continue;
+    }
+    racks_changed = true;
+    if (record.authoritative_current) {
+      record.authoritative_current = false;
+      record.non_authoritative_reason = "evidence_expired";
+    }
+  }
+  bool links_changed = false;
+  for (auto& entry : canonical.links) {
+    links_changed = expires(entry.second.header.evidence) || links_changed;
+  }
+  bool declarations_changed = false;
+  const auto visit = [&expires, &declarations_changed](auto& records) {
+    for (auto& entry : records) {
+      declarations_changed = expires(entry.second.header.evidence) || declarations_changed;
+    }
+  };
+  visit(canonical.placement_domains);
+  visit(canonical.capacity_domains);
+  visit(canonical.failure_domains);
+  visit(canonical.network_domains);
+  visit(canonical.storage_domains);
+  visit(canonical.power_domains);
+  visit(canonical.cooling_domains);
+  visit(canonical.link_domains);
+  visit(canonical.constraints);
+  if (!racks_changed && !links_changed && !declarations_changed) {
+    return;
+  }
+  // Whoever holds an earlier snapshot must see that it no longer describes the
+  // present. At the end of a counter the evidence is stale all the same.
+  if (racks_changed || links_changed) {
+    (void)bump(canonical.health_generation);
+  }
+  if (links_changed) {
+    (void)bump(canonical.connectivity_generation);
+  }
+  (void)bump(canonical.generation);
+  canonical.lifecycle = evaluate_readiness(canonical).lifecycle;
+  canonical.last_mutation_at = at;
+  touch_state();
+}
+
 MutationResult ClusterCoordinator::Impl::apply_and_commit(const MutationRequest& request) {
   CommitHook* const active_hook = hook.load();
   if (active_hook != nullptr) {
     active_hook->before_candidate(request.kind);
   }
 
-  std::lock_guard<std::mutex> lock(state_mutex);
+  std::unique_lock<std::mutex> lock(state_mutex);
+  const Timestamp applied_at = now();
+  expire_evidence(applied_at);
   StateJournal journal(canonical);
   // Snapshot every scalar the commit path may touch (lifecycle and cluster
   // generation in particular) before applying anything, so that a refusal, an
   // invariant violation, or a persistence failure restores the exact prior
   // state including membership and topology generations.
   journal.record_scalars();
-  ApplyContext ctx{canonical, config, now(), journal};
+  ApplyContext ctx{canonical, config, applied_at, journal};
   MutationResult result = apply_request(ctx, request);
 
   if (result.outcome == MutationOutcome::Rejected) {
@@ -1988,6 +2407,23 @@ MutationResult ClusterCoordinator::Impl::apply_and_commit(const MutationRequest&
   }
 
   touch_state();
+  note_expiry(request.evidence);
+  note_expiry(request.rack_reference.evidence);
+  const auto note_record = [this](const auto& record) {
+    if (record.has_value()) {
+      note_expiry(record->header.evidence);
+    }
+  };
+  note_record(request.link);
+  note_record(request.placement_domain);
+  note_record(request.capacity_domain);
+  note_record(request.failure_domain);
+  note_record(request.network_domain);
+  note_record(request.storage_domain);
+  note_record(request.power_domain);
+  note_record(request.cooling_domain);
+  note_record(request.link_domain);
+  note_record(request.constraint);
   ++commits;
   ++mutations_accepted;
   fill_generations(canonical, result);
@@ -2000,6 +2436,7 @@ MutationResult ClusterCoordinator::Impl::apply_and_commit(const MutationRequest&
   result.explanation.sort_factors();
   result.explanation.bound_factors();
   result.error = StructuredError::none();
+  lock.unlock();
   if (active_hook != nullptr) {
     // The new state is published (touch_state above) and the result is final:
     // this is the observation point a hook may use to record the outcome.
@@ -2008,21 +2445,48 @@ MutationResult ClusterCoordinator::Impl::apply_and_commit(const MutationRequest&
   return result;
 }
 
-void ClusterCoordinator::Impl::apply_fence(const RackAgentBootId& boot,
-                                           std::string_view reason) {
+void ClusterCoordinator::Impl::release_evidence(const RackAgentBootId& boot,
+                                                std::string_view reason, bool permanent) {
   std::lock_guard<std::mutex> lock(state_mutex);
+  const Timestamp at = now();
+  expire_evidence(at);
+  if (!boot.known() || !canonical.epoch.known()) {
+    return;
+  }
+  // The reason becomes part of the durable record, which requires a bounded one.
+  const std::string recorded_reason =
+      reason.empty() ? std::string("fenced")
+                     : std::string(reason.substr(0, (std::min)(reason.size(), std::size_t{256})));
   StateJournal journal(canonical);
+  journal.record_scalars();
+  const auto age = [permanent](EvidenceStamp& stamp) {
+    if (permanent) {
+      stamp.mark_revalidation_required();
+    } else if (stamp.freshness == Freshness::Fresh) {
+      stamp.freshness = Freshness::Stale;
+    }
+  };
   bool changed = false;
+  RackId fenced_rack = RackId::parse("unknown-rack").value();
+  bool rack_found = false;
   for (auto& entry : canonical.racks) {
     RackRecord& record = entry.second;
     if (record.reference.boot != boot) {
       continue;
     }
     journal.record_rack(entry.first);
+    if (!rack_found) {
+      fenced_rack = entry.first;
+      rack_found = true;
+    }
     record.authoritative_current = false;
-    record.reference.currentness = RackCurrentness::RevalidationRequired;
-    record.reference.evidence.mark_revalidation_required();
-    record.non_authoritative_reason = std::string(reason);
+    if (permanent) {
+      record.reference.currentness = RackCurrentness::RevalidationRequired;
+    } else {
+      record.reference.health = HealthState::Degraded;
+    }
+    age(record.reference.evidence);
+    record.non_authoritative_reason = recorded_reason;
     changed = true;
   }
   for (auto& entry : canonical.links) {
@@ -2032,41 +2496,35 @@ void ClusterCoordinator::Impl::apply_fence(const RackAgentBootId& boot,
     journal.record(&ClusterState::links, entry.first);
     entry.second.reachability = Reachability::Unknown;
     entry.second.health = HealthState::Unknown;
-    entry.second.header.evidence.mark_revalidation_required();
+    age(entry.second.header.evidence);
     changed = true;
   }
-  const bool already_fenced = canonical.is_boot_fenced(boot);
-  if (changed && !already_fenced) {
-    journal.record_scalars();
+  if (permanent && !canonical.is_boot_fenced(boot)) {
+    // An incarnation that owns nothing is fenced as well: it must not be able to
+    // publish later.
     FencedAuthority fenced;
     fenced.boot = boot;
-    fenced.rack = RackId::parse("unknown-rack").value();
-    for (const auto& entry : canonical.racks) {
-      if (entry.second.reference.boot == boot) {
-        fenced.rack = entry.first;
-        break;
-      }
-    }
-    fenced.reason = std::string(reason);
-    fenced.fenced_at = now();
+    fenced.rack = fenced_rack;
+    fenced.reason = recorded_reason;
+    fenced.fenced_at = at;
     canonical.fenced_authorities.push_back(std::move(fenced));
     std::sort(canonical.fenced_authorities.begin(), canonical.fenced_authorities.end(),
               [](const FencedAuthority& lhs, const FencedAuthority& rhs) {
                 return lhs.boot < rhs.boot;
               });
+    changed = true;
   }
   if (!changed) {
     journal.rollback();
     return;
   }
-  journal.record_scalars();
   const ReadinessEvaluation evaluation = evaluate_readiness(canonical);
   canonical.lifecycle = evaluation.lifecycle;
   if (!bump(canonical.generation) || !bump(canonical.health_generation)) {
     journal.rollback();
     return;
   }
-  canonical.last_mutation_at = now();
+  canonical.last_mutation_at = at;
   // The fence stands even when it cannot be made durable. Rolling it back would
   // leave the evidence of a dead incarnation authoritative with nobody left to
   // fence it again; the next successful commit persists the fence, and a restart
@@ -2075,7 +2533,9 @@ void ClusterCoordinator::Impl::apply_fence(const RackAgentBootId& boot,
   (void)persist_now(ignored);
   touch_state();
   ++commits;
-  ++fence_events;
+  if (permanent) {
+    ++fence_events;
+  }
 }
 
 void ClusterCoordinator::Impl::run_commit() {
@@ -2098,7 +2558,11 @@ void ClusterCoordinator::Impl::run_commit() {
       return;
     }
     if (item.kind == detail::QueueItem::Kind::Fence) {
-      apply_fence(item.fence_boot, item.fence_reason);
+      release_evidence(item.fence_boot, item.fence_reason, true);
+      continue;
+    }
+    if (item.kind == detail::QueueItem::Kind::EvidenceStale) {
+      release_evidence(item.fence_boot, item.fence_reason, false);
       continue;
     }
     MutationResult result = apply_and_commit(item.request);

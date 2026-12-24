@@ -59,7 +59,7 @@ void print_probe(const char* label, const CudaProbeResult& probe) {
 
 /// Fails with the measured reason and detail when a probe that must succeed did
 /// not, so a failure is never reported as a bare boolean.
-void expect_probe_success(const char* what, const CudaProbeResult& probe) {
+[[maybe_unused]] void expect_probe_success(const char* what, const CudaProbeResult& probe) {
   if (probe.success) {
     return;
   }

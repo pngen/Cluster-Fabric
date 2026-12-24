@@ -167,6 +167,8 @@ struct ReadinessEvaluation {
   std::vector<ReadinessBlocker> blockers;
 
   [[nodiscard]] bool ok() const noexcept { return satisfied; }
+
+  friend bool operator==(const ReadinessEvaluation&, const ReadinessEvaluation&) = default;
 };
 
 }  // namespace cluster_fabric

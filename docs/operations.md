@@ -86,7 +86,7 @@ target_link_libraries(my_service PRIVATE cluster_fabric::cluster_fabric)
 ```
 
 `cluster_fabricConfig.cmake` calls `find_dependency(CUDAToolkit)` only when the build that
-installed it had CUDA enabled, and `find_dependency(Threads)` on non-Windows platforms.
+installed it had CUDA enabled, and `find_dependency(Threads)` always.
 
 ```cpp
 #include "cluster_fabric/cluster_fabric.hpp"
@@ -174,14 +174,16 @@ Behaviour (`apps/rack_agent_main.cpp`):
 - `--coordinator` is mandatory: the parser returns false unless a host and a non-zero port were
   parsed, so the agent exits with code 2 and prints usage without it.
 - Exit codes: 2 for usage or an invalid cluster/rack/publisher identity, 3 when the connect or
-  handshake fails, 4 when the first publication is refused.
+  handshake fails, 4 when the first publication is refused, 5 when a later refresh, supersession
+  or heartbeat is refused or the coordinator is gone.
 - Without `--gpu` the composition is explicitly SYNTHETIC
   (`composition_label = "synthetic-rack-agent-composition"`, provenance `SYNTHETIC`) with
   `--devices` accelerators of `--device-memory` MiB each, plus fixed CPU, memory and NIC
   counts. With `--gpu` the composition comes from the measured device and the endpoint
   connectivity is `DirectFabric` instead of `Unknown`.
-- The agent publishes once, optionally supersedes the rack generation, then heartbeats every
-  `--heartbeat` ms until stopped. A refused heartbeat ends the loop with a diagnostic.
+- The agent publishes, refreshes its evidence three times per `--ttl`, optionally supersedes the
+  rack generation after `--supersede-after` publications, and heartbeats every `--heartbeat` ms
+  until stopped. A refused refresh or heartbeat ends the loop with a diagnostic.
 - Output includes the coordinator, cluster and topology epochs from the handshake, the accepted
   generation and membership generation, and a final line with the publication, heartbeat and state
   counts.
@@ -209,11 +211,8 @@ cluster_fabric_inspect [options]
   with code 3.
 - The live path uses only `HELLO`, `SNAPSHOT_REQUEST` and `VALIDATE_SNAPSHOT_REQUEST`; it
   never sends a mutation. Connection or handshake failures exit with code 4.
-- The live path sends its HELLO with the cluster identity `cluster-fabric-inspect`
-  (`apps/inspect_main.cpp:410`). The coordinator completes a handshake only for its own cluster
-  identity, so live inspection matches a coordinator started with
-  `--cluster cluster-fabric-inspect`; against any other cluster the handshake is refused with
-  `REJECT_WRONG_CLUSTER`. This is a property of the current code, not a documented option.
+- The live path does not need the cluster identity: a coordinator that refuses the first `HELLO`
+  names the cluster it serves, and the inspector asks for that one.
 
 Live output:
 
@@ -254,6 +253,7 @@ blocker list is empty, and `lifecycle` is derived from the blockers and the cont
 | `mandatory_rack_missing`, `mandatory_rack_not_active`, `mandatory_rack_not_current` | A rack listed in `mandatory_racks` is absent, not active, or not authoritative current. |
 | `active_rack_not_current` | `require_all_active_racks_current` is set and an active rack is not authoritative current. |
 | `rack_revalidation_required` | An active rack needs revalidation. |
+| `unavailable_rack` | `allow_degraded` is false and a rack is `UNAVAILABLE`. |
 | `connectivity_evidence_missing`, `minimum_current_links_not_met` | `require_connectivity_evidence` is set and current links are absent or below `minimum_current_links`. |
 | `placement_domain_class_missing`, `failure_domain_class_missing` | A required domain class has no current domain. |
 | `structural_conflict` | Only when `require_no_conflicts` is set: a link references a rack that is not a member, a rack is authoritative current under a fenced process incarnation, or a retired rack is still authoritative current. |

@@ -101,6 +101,10 @@ class RackAgent {
   [[nodiscard]] MutationResult publish();
   /// Advances to p new_generation under current authority and publishes.
   [[nodiscard]] MutationResult supersede(RackGeneration new_generation);
+  /// Republishes the health and the topology this agent already published, before
+  /// their time-to-live ends. It never re-admits a rack that was taken out of
+  /// service, which publish() would.
+  [[nodiscard]] MutationResult refresh();
   /// Republishes dynamic evidence after a coordinator restart.
   [[nodiscard]] MutationResult revalidate();
   [[nodiscard]] MutationResult heartbeat();

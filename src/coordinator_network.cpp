@@ -13,6 +13,8 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -22,15 +24,20 @@
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #else
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <unistd.h>
+
+#include <cerrno>
 #endif
 
 namespace cluster_fabric {
@@ -86,9 +93,19 @@ socket_handle open_listener(const std::string& bind_address, std::uint16_t port,
   if (handle == kInvalidSocket) {
     return kInvalidSocket;
   }
-  int reuse = 1;
-  ::setsockopt(static_cast<socket_handle>(handle), SOL_SOCKET, SO_REUSEADDR,
-               reinterpret_cast<const char*>(&reuse), static_cast<int>(sizeof(reuse)));
+  // One coordinator owns its address. On Windows SO_REUSEADDR would let a second
+  // process bind the same port and take over its peers.
+  int enabled = 1;
+#if defined(_WIN32)
+  const int option = SO_EXCLUSIVEADDRUSE;
+#else
+  const int option = SO_REUSEADDR;
+#endif
+  if (::setsockopt(handle, SOL_SOCKET, option, reinterpret_cast<const char*>(&enabled),
+                   static_cast<int>(sizeof(enabled))) != 0) {
+    close_socket(handle);
+    return kInvalidSocket;
+  }
 
   sockaddr_in address;
   std::memset(&address, 0, sizeof(address));
@@ -129,29 +146,58 @@ namespace {
 
 enum class TransferResult { Ok, Closed, Error, Stopped };
 
-enum class Readiness { Readable, Idle, Error };
+enum class Readiness { Ready, Idle, Error };
+enum class Direction { Read, Write };
 
-/// Waits until the handle is readable or the poll interval expires. The poll
+#if defined(MSG_NOSIGNAL)
+constexpr int kSendFlags = MSG_NOSIGNAL;
+#else
+constexpr int kSendFlags = 0;
+#endif
+
+/// Every wait of a session is a poll, so its reads and writes must not block.
+[[nodiscard]] bool set_nonblocking(detail::socket_handle handle) noexcept {
+#if defined(_WIN32)
+  u_long enabled = 1;
+  return ::ioctlsocket(handle, static_cast<long>(FIONBIO), &enabled) == 0;
+#else
+  const int flags = ::fcntl(handle, F_GETFL, 0);
+  return flags >= 0 && ::fcntl(handle, F_SETFL, flags | O_NONBLOCK) == 0;
+#endif
+}
+
+[[nodiscard]] bool would_block() noexcept {
+#if defined(_WIN32)
+  const int code = WSAGetLastError();
+  return code == WSAEINTR || code == WSAEWOULDBLOCK;
+#else
+  return errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK;
+#endif
+}
+
+/// Waits until the handle is ready or the poll interval expires. The poll
 /// interval exists only so a session can observe the shutdown flag; it is not
 /// an operation timeout. An expired poll is reported as Idle, never as
 /// readable: a blocking read on a socket with nothing to deliver would not see
 /// the shutdown flag again until the peer sent or closed.
-[[nodiscard]] Readiness wait_readable(detail::socket_handle handle) noexcept {
-  fd_set read_set;
-  FD_ZERO(&read_set);
-  FD_SET(static_cast<detail::socket_handle>(handle), &read_set);
+[[nodiscard]] Readiness wait_ready(detail::socket_handle handle, Direction direction) noexcept {
+  fd_set handles;
+  FD_ZERO(&handles);
+  FD_SET(handle, &handles);
+  fd_set* const reading = direction == Direction::Read ? &handles : nullptr;
+  fd_set* const writing = direction == Direction::Write ? &handles : nullptr;
   timeval interval;
   interval.tv_sec = 0;
   interval.tv_usec = 100'000;
 #if defined(_WIN32)
-  const int result = ::select(0, &read_set, nullptr, nullptr, &interval);
+  const int result = ::select(0, reading, writing, nullptr, &interval);
 #else
-  const int result = ::select(static_cast<int>(handle) + 1, &read_set, nullptr, nullptr, &interval);
+  const int result = ::select(handle + 1, reading, writing, nullptr, &interval);
 #endif
   if (result < 0) {
-    return Readiness::Error;
+    return would_block() ? Readiness::Idle : Readiness::Error;
   }
-  return result == 0 ? Readiness::Idle : Readiness::Readable;
+  return result == 0 ? Readiness::Idle : Readiness::Ready;
 }
 
 [[nodiscard]] TransferResult receive_exact(detail::socket_handle handle, char* out, std::size_t count,
@@ -161,28 +207,22 @@ enum class Readiness { Readable, Idle, Error };
     if (stop.load()) {
       return TransferResult::Stopped;
     }
-    const Readiness readiness = wait_readable(handle);
+    const Readiness readiness = wait_ready(handle, Direction::Read);
     if (readiness == Readiness::Error) {
       return TransferResult::Error;
     }
     if (readiness == Readiness::Idle) {
       continue;
     }
-    const int chunk = ::recv(handle, out + received, static_cast<int>(count - received), 0);
+    const int chunk = static_cast<int>(
+        ::recv(handle, out + received, static_cast<int>(count - received), 0));
     if (chunk == 0) {
       return TransferResult::Closed;
     }
     if (chunk < 0) {
-#if defined(_WIN32)
-      const int code = WSAGetLastError();
-      if (code == WSAEINTR || code == WSAEWOULDBLOCK) {
+      if (would_block()) {
         continue;
       }
-#else
-      if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
-        continue;
-      }
-#endif
       return TransferResult::Error;
     }
     received += static_cast<std::size_t>(chunk);
@@ -190,34 +230,66 @@ enum class Readiness { Readable, Idle, Error };
   return TransferResult::Ok;
 }
 
-[[nodiscard]] bool send_all(detail::socket_handle handle, std::string_view bytes) noexcept {
-  std::size_t sent = 0;
-  while (sent < bytes.size()) {
-    const int chunk = ::send(handle, bytes.data() + sent,
-                             static_cast<int>(bytes.size() - sent), 0);
-    if (chunk <= 0) {
-#if defined(_WIN32)
-      if (chunk < 0 && WSAGetLastError() == WSAEINTR) {
-        continue;
-      }
-#else
-      if (chunk < 0 && errno == EINTR) {
-        continue;
-      }
-#endif
+/// A peer that stops reading must not keep the coordinator from stopping, so a
+/// write observes the shutdown flag exactly as a read does.
+[[nodiscard]] bool send_all(detail::socket_handle handle, std::string_view bytes,
+                            const std::atomic<bool>& stop) noexcept {
+  while (!bytes.empty()) {
+    if (stop.load()) {
       return false;
     }
-    sent += static_cast<std::size_t>(chunk);
+    const Readiness readiness = wait_ready(handle, Direction::Write);
+    if (readiness == Readiness::Error) {
+      return false;
+    }
+    if (readiness == Readiness::Idle) {
+      continue;
+    }
+    const std::size_t piece = (std::min)(bytes.size(), std::size_t{64} * 1024);
+    const int chunk =
+        static_cast<int>(::send(handle, bytes.data(), static_cast<int>(piece), kSendFlags));
+    if (chunk <= 0) {
+      if (chunk < 0 && would_block()) {
+        continue;
+      }
+      return false;
+    }
+    bytes.remove_prefix(static_cast<std::size_t>(chunk));
   }
   return true;
 }
 
-[[nodiscard]] std::string frame_for(MessageType type, std::uint64_t sequence,
-                                    const std::string& payload, std::uint32_t max_payload) {
-  return encode_frame(type, sequence, payload, 0, max_payload);
+/// Wakes the peer and the session worker without closing the handle.
+void shutdown_session(detail::Session& session) {
+  std::lock_guard<std::mutex> lock(session.handle_mutex);
+  detail::shutdown_socket(session.handle);
+}
+
+void close_session(detail::Session& session) {
+  std::lock_guard<std::mutex> lock(session.handle_mutex);
+  detail::shutdown_socket(session.handle);
+  detail::close_socket(session.handle);
+  session.handle = detail::kInvalidSocket;
+}
+
+/// Mutations that publish evidence about one rack.
+[[nodiscard]] bool publishes_rack_evidence(MutationKind kind) noexcept {
+  return kind == MutationKind::AddRack || kind == MutationKind::RecoverRack ||
+         kind == MutationKind::UpdateRackGeneration ||
+         kind == MutationKind::PublishHealthCurrentness;
+}
+
+[[nodiscard]] std::string refusal_text(const MutationResult& result) {
+  return result.accepted() ? result.explanation.summary : result.error.message;
 }
 
 }  // namespace
+
+std::uint32_t ClusterCoordinator::Impl::effective_max_payload() const noexcept {
+  return config.max_frame_payload == 0
+             ? kMaxFramePayloadBytes
+             : (std::min)(config.max_frame_payload, kAbsoluteMaxFramePayloadBytes);
+}
 
 SnapshotValidation ClusterCoordinator::Impl::validate_view(const SnapshotView& view) {
   return with_state([&view](const ClusterState& state, const ClusterIndexes&) {
@@ -323,13 +395,14 @@ SnapshotValidation ClusterCoordinator::Impl::validate_view(const SnapshotView& v
         add(SnapshotStaleReason::MembershipChanged, "rack/" + entry.first.value());
       }
     }
-    if (!is_consumable_lifecycle(state.lifecycle)) {
-      add(SnapshotStaleReason::LifecycleNotConsumable, std::string(to_string(state.lifecycle)));
-    }
     validation.current = validation.reasons.empty();
     validation.consumable = validation.current && is_consumable_lifecycle(state.lifecycle);
-    validation.explanation = Explanation::make(validation.current ? "snapshot_current"
-                                                                  : "snapshot_stale",
+    if (!is_consumable_lifecycle(state.lifecycle)) {
+      // A typed reason, not a generation mismatch: the view still matches.
+      add(SnapshotStaleReason::LifecycleNotConsumable, std::string(to_string(state.lifecycle)));
+    }
+    validation.explanation = Explanation::make(validation.reasons.empty() ? "snapshot_current"
+                                                                          : "snapshot_stale",
                                                "snapshot", validation.describe());
     for (std::size_t i = 0; i < validation.reasons.size(); ++i) {
       validation.explanation.add(std::string(to_string(validation.reasons[i])),
@@ -345,15 +418,25 @@ SnapshotValidation ClusterCoordinator::Impl::validate_view(const SnapshotView& v
 
 bool ClusterCoordinator::Impl::send_frame(detail::Session& session, MessageType type,
                                           std::uint64_t sequence, const std::string& payload) {
-  const std::string frame = frame_for(type, sequence, payload, config.max_frame_payload);
+  const std::uint32_t max_payload = effective_max_payload();
+  // Every payload starts with a version tag, so an empty one could not be encoded.
+  std::string frame =
+      payload.empty() ? std::string() : encode_frame(type, sequence, payload, 0, max_payload);
   if (frame.empty()) {
-    return false;
+    // The peer is waiting for an answer: tell it that this one does not exist.
+    ErrorMessage error;
+    error.error = StructuredError::make(ErrorCategory::Protocol, ErrorStage::Encode,
+                                        "response_too_large",
+                                        std::string(to_string(type)) +
+                                            " cannot be encoded within the frame payload bound");
+    frame = encode_frame(MessageType::Error, sequence, encode_error(error), 0,
+                         (std::max)(max_payload, std::uint32_t{4096}));
   }
   std::lock_guard<std::mutex> lock(session.write_mutex);
   if (session.handle == detail::kInvalidSocket) {
     return false;
   }
-  if (!send_all(session.handle, frame)) {
+  if (!send_all(session.handle, frame, session.stop)) {
     return false;
   }
   ++frames_out;
@@ -397,7 +480,8 @@ void ClusterCoordinator::Impl::detach_session(std::uint64_t id) {
         std::lock_guard<std::mutex> lock(queue_mutex);
         if (!stopping) {
           detail::QueueItem item;
-          item.kind = detail::QueueItem::Kind::Fence;
+          item.kind = fenced ? detail::QueueItem::Kind::Fence
+                             : detail::QueueItem::Kind::EvidenceStale;
           item.fence_boot = boot;
           item.fence_reason = fenced ? "session_closed" : "session_closed_evidence_stale";
           queue.push_back(std::move(item));
@@ -412,16 +496,28 @@ void ClusterCoordinator::Impl::detach_session(std::uint64_t id) {
 }
 
 void ClusterCoordinator::Impl::run_accept() {
+  // stop() closes the listener only after this thread has ended, so the handle
+  // stays valid here. The poll exists only to observe the shutdown flag, and a
+  // connection that vanishes between the poll and the accept must not block it.
+  (void)set_nonblocking(listener);
   while (accepting.load()) {
+    if (wait_ready(listener, Direction::Read) != Readiness::Ready) {
+      continue;
+    }
     sockaddr_in peer;
     std::memset(&peer, 0, sizeof(peer));
+#if defined(_WIN32)
     int length = static_cast<int>(sizeof(peer));
+#else
+    socklen_t length = static_cast<socklen_t>(sizeof(peer));
+#endif
     const detail::socket_handle handle = static_cast<detail::socket_handle>(
         ::accept(listener, reinterpret_cast<sockaddr*>(&peer), &length));
     if (handle == detail::kInvalidSocket) {
-      if (!accepting.load()) {
-        return;
-      }
+      continue;
+    }
+    if (!set_nonblocking(handle)) {
+      detail::close_socket(handle);
       continue;
     }
     bool admitted = false;
@@ -442,8 +538,16 @@ void ClusterCoordinator::Impl::run_accept() {
       sessions[session->id] = session;
     }
     ++sessions_opened;
-    std::thread worker([this, session]() { run_session(session); });
-    worker.detach();
+    try {
+      std::thread worker([this, session]() { run_session(session); });
+      worker.detach();
+    } catch (const std::system_error&) {
+      // No worker could be started: this connection is refused, nothing else.
+      close_session(*session);
+      ++sessions_closed;
+      std::lock_guard<std::mutex> lock(sessions_mutex);
+      sessions.erase(session->id);
+    }
   }
 }
 
@@ -457,16 +561,23 @@ void ClusterCoordinator::Impl::close_all_sessions() {
   }
   for (const std::shared_ptr<detail::Session>& session : snapshot) {
     session->stop.store(true);
-    detail::shutdown_socket(session->handle);
+    shutdown_session(*session);
   }
 }
 
 void ClusterCoordinator::Impl::run_session(const std::shared_ptr<detail::Session>& session) {
-  std::uint64_t sequence = 0;
-  std::uint32_t max_payload = config.max_frame_payload;
-  if (max_payload == 0 || max_payload > kAbsoluteMaxFramePayloadBytes) {
-    max_payload = kMaxFramePayloadBytes;
+  try {
+    serve_session(session);
+  } catch (...) {
+    // Whatever went wrong in one session ends that session only.
   }
+  detach_session(session->id);
+  close_session(*session);
+}
+
+void ClusterCoordinator::Impl::serve_session(const std::shared_ptr<detail::Session>& session) {
+  std::uint64_t sequence = 0;
+  const std::uint32_t max_payload = effective_max_payload();
   bool handshake_done = false;
 
   for (;;) {
@@ -516,11 +627,25 @@ void ClusterCoordinator::Impl::run_session(const std::shared_ptr<detail::Session
     const std::string& payload = frame.payload;
     const MessageType type = frame.header.type;
 
+    if (type == MessageType::Hello && handshake_done) {
+      // The session is bound to one incarnation for its whole life.
+      ErrorMessage error;
+      error.error = StructuredError::make(ErrorCategory::Protocol, ErrorStage::ValidateAuthority,
+                                          "handshake_repeated",
+                                          "this session already completed its handshake");
+      send_frame(*session, MessageType::Error, ++sequence, encode_error(error));
+      break;
+    }
+
     if (type == MessageType::Hello) {
       HelloMessage hello;
       const DecodeOutcome decoded = decode_hello(payload, hello);
       HelloAckMessage ack;
-      ack.cluster = config.cluster;
+      const ClusterId served =
+          with_state([](const ClusterState& state, const ClusterIndexes&) { return state.id; });
+      // The acknowledgement must carry a valid identity even before this
+      // coordinator has one.
+      ack.cluster = served.known() || !decoded.ok() ? served : hello.cluster;
       if (!decoded.ok()) {
         ack.accepted = false;
         ack.reason = RejectionReason::Malformed;
@@ -529,10 +654,18 @@ void ClusterCoordinator::Impl::run_session(const std::shared_ptr<detail::Session
         ack.accepted = false;
         ack.reason = RejectionReason::Malformed;
         ack.detail = "unsupported protocol version";
-      } else if (hello.cluster != config.cluster) {
+      } else if (!served.known()) {
+        ack.accepted = false;
+        ack.reason = RejectionReason::NotReady;
+        ack.detail = "the cluster has not been declared";
+      } else if (hello.cluster != served) {
         ack.accepted = false;
         ack.reason = RejectionReason::WrongCluster;
         ack.detail = "peer targets a different cluster";
+      } else if (!claim_boot(*session, hello.boot)) {
+        ack.accepted = false;
+        ack.reason = RejectionReason::NotAuthorized;
+        ack.detail = "this process incarnation already has a session";
       } else {
         with_state([&ack](const ClusterState& state, const ClusterIndexes&) {
           ack.accepted = true;
@@ -543,7 +676,6 @@ void ClusterCoordinator::Impl::run_session(const std::shared_ptr<detail::Session
           ack.lifecycle = state.lifecycle;
           return 0;
         });
-        session->boot = hello.boot;
         handshake_done = true;
       }
       send_frame(*session, MessageType::HelloAck, ++sequence, encode_hello_ack(ack));
@@ -586,14 +718,14 @@ void ClusterCoordinator::Impl::run_session(const std::shared_ptr<detail::Session
           request.rack_reference.composition = message.composition;
           request.rack_reference.origin_label = message.origin_label;
           request.rack_reference.publisher = message.publisher;
-          request.rack_reference.boot = session->boot.value_or(message.authority.boot.value());
+          request.rack_reference.boot = *session->boot;
           request.rack_reference.publication = message.authority.publication;
           request.evidence = EvidenceStamp::make(EvidenceProvenance::Reported, now(), 0);
           request.reason = "rack_publisher_registration";
           const MutationResult result = submit(request);
           ack.accepted = result.accepted();
           ack.reason = result.reason;
-          ack.detail = result.explanation.summary;
+          ack.detail = refusal_text(result);
           ack.coordinator_epoch = result.coordinator_epoch;
           ack.cluster_epoch = result.cluster_epoch;
           ack.topology_epoch = result.topology_epoch;
@@ -616,10 +748,19 @@ void ClusterCoordinator::Impl::run_session(const std::shared_ptr<detail::Session
               "PUBLISH payload is malformed", "malformed_payload");
         } else {
           MutationRequest request = message.request;
-          if (session->boot.has_value()) {
-            request.authority.boot = session->boot;
+          request.authority.boot = session->boot;
+          const RackId rack = request.authority.rack.value_or(request.rack_reference.rack);
+          if (config.require_registration && publishes_rack_evidence(request.kind) &&
+              std::find(session->racks.begin(), session->racks.end(), rack) ==
+                  session->racks.end()) {
+            response.result = MutationResult::rejected(
+                RejectionReason::NotAuthorized, ErrorStage::ValidateAuthority,
+                "rack/" + rack.value(),
+                "a rack publisher must register before it may publish rack evidence",
+                "registration_required");
+          } else {
+            response.result = submit(request);
           }
-          response.result = submit(request);
         }
         send_frame(*session, MessageType::PublishResult, ++sequence,
                    encode_publish_result(response));
@@ -634,12 +775,12 @@ void ClusterCoordinator::Impl::run_session(const std::shared_ptr<detail::Session
           ack.reason = RejectionReason::Malformed;
           ack.detail = "HEARTBEAT payload is malformed";
         } else {
-          with_state([&ack, &message, this](const ClusterState& state, const ClusterIndexes&) {
+          with_state([&ack, &message, &session](const ClusterState& state, const ClusterIndexes&) {
             ack.coordinator_epoch = state.coordinator_epoch;
             ack.cluster_epoch = state.epoch;
             ack.topology_epoch = state.topology_epoch;
             ack.lifecycle = state.lifecycle;
-            if (message.cluster != config.cluster) {
+            if (message.cluster != state.id) {
               ack.accepted = false;
               ack.reason = RejectionReason::WrongCluster;
               ack.detail = "heartbeat targets a different cluster";
@@ -651,6 +792,10 @@ void ClusterCoordinator::Impl::run_session(const std::shared_ptr<detail::Session
               ack.accepted = false;
               ack.reason = RejectionReason::StaleClusterEpoch;
               ack.detail = "heartbeat was authored under a superseded cluster epoch";
+            } else if (state.is_boot_fenced(*session->boot)) {
+              ack.accepted = false;
+              ack.reason = RejectionReason::StaleRackBoot;
+              ack.detail = "this process incarnation is permanently fenced";
             } else {
               ack.accepted = true;
             }
@@ -668,13 +813,21 @@ void ClusterCoordinator::Impl::run_session(const std::shared_ptr<detail::Session
           response.accepted = false;
           response.reason = RejectionReason::Malformed;
           response.detail = "SNAPSHOT_REQUEST payload is malformed";
-        } else if (message.cluster != config.cluster) {
-          response.accepted = false;
-          response.reason = RejectionReason::WrongCluster;
-          response.detail = "snapshot request targets a different cluster";
         } else {
-          response.accepted = true;
-          response.view = SnapshotView::from_snapshot(make_snapshot());
+          SnapshotView view = SnapshotView::from_snapshot(make_snapshot());
+          if (message.cluster != view.cluster) {
+            response.accepted = false;
+            response.reason = RejectionReason::WrongCluster;
+            response.detail = "snapshot request targets a different cluster";
+          } else {
+            response.accepted = true;
+            response.view = std::move(view);
+          }
+        }
+        if (!response.accepted) {
+          // A refusal carries no view, but the codec refuses an empty identity.
+          response.view.cluster = with_state(
+              [](const ClusterState& state, const ClusterIndexes&) { return state.id; });
         }
         send_frame(*session, MessageType::SnapshotResponse, ++sequence,
                    encode_snapshot_response(response));
@@ -707,15 +860,13 @@ void ClusterCoordinator::Impl::run_session(const std::shared_ptr<detail::Session
           request.kind = MutationKind::RevalidateRecoveredState;
           request.cluster = message.cluster;
           request.authority = message.authority;
-          if (session->boot.has_value()) {
-            request.authority.boot = session->boot;
-          }
+          request.authority.boot = session->boot;
           request.racks = message.racks;
           request.evidence = EvidenceStamp::make(EvidenceProvenance::Reported, now(), 0);
           const MutationResult result = submit(request);
           response.accepted = result.accepted();
           response.reason = result.reason;
-          response.detail = result.explanation.summary;
+          response.detail = refusal_text(result);
           response.lifecycle = result.lifecycle;
           response.readiness = with_state([](const ClusterState& state, const ClusterIndexes&) {
             return evaluate_readiness(state);
@@ -748,18 +899,30 @@ void ClusterCoordinator::Impl::run_session(const std::shared_ptr<detail::Session
                                             "unknown_message",
                                             "message type is not accepted by the coordinator");
         send_frame(*session, MessageType::Error, ++sequence, encode_error(error));
+        session->stop.store(true);
         break;
       }
     }
   }
 
-  detach_session(session->id);
-  detail::shutdown_socket(session->handle);
-  detail::close_socket(session->handle);
-  session->handle = detail::kInvalidSocket;
+}
+
+/// Binds the session to one process incarnation. An incarnation is one process, so
+/// it has one session: a second one could publish as that process and, by closing,
+/// fence it.
+bool ClusterCoordinator::Impl::claim_boot(detail::Session& session, const RackAgentBootId& boot) {
+  std::lock_guard<std::mutex> lock(sessions_mutex);
+  for (const auto& entry : sessions) {
+    if (entry.second->id != session.id && entry.second->boot == boot) {
+      return false;
+    }
+  }
+  session.boot = boot;
+  return true;
 }
 
 void ClusterCoordinator::Impl::stop() {
+  std::lock_guard<std::mutex> lifecycle(lifecycle_mutex);
   // Stop accepting mutations immediately: submit() must never wait for a
   // commit thread that is about to exit. The shutdown flag is published under
   // the queue lock first so a racing submit() reports SHUTTING_DOWN rather than
@@ -769,15 +932,13 @@ void ClusterCoordinator::Impl::stop() {
     stopping = true;
   }
   running.store(false);
-  if (accepting.exchange(false)) {
-    if (listener != detail::kInvalidSocket) {
-      detail::shutdown_socket(listener);
-      detail::close_socket(listener);
-      listener = detail::kInvalidSocket;
-    }
-  }
+  accepting.store(false);
   if (accept_thread.joinable()) {
     accept_thread.join();
+  }
+  if (listener != detail::kInvalidSocket) {
+    detail::close_socket(listener);
+    listener = detail::kInvalidSocket;
   }
 
   close_all_sessions();
@@ -793,7 +954,7 @@ void ClusterCoordinator::Impl::stop() {
       lock.unlock();
       for (const std::shared_ptr<detail::Session>& session : snapshot) {
         session->stop.store(true);
-        detail::shutdown_socket(session->handle);
+        shutdown_session(*session);
       }
       lock.lock();
       if (sessions.empty()) {
@@ -834,10 +995,6 @@ void ClusterCoordinator::Impl::stop() {
     item.slot->condition.notify_all();
   }
 
-  if (listener != detail::kInvalidSocket) {
-    detail::close_socket(listener);
-    listener = detail::kInvalidSocket;
-  }
   if (store != nullptr) {
     store->discard_temporary();
   }

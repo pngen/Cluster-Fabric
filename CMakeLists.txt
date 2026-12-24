@@ -63,8 +63,8 @@ function(cluster_fabric_strict_options target)
   endif()
   if(CLUSTER_FABRIC_ENABLE_SANITIZERS)
     if(MSVC)
-      target_compile_options(${target} PRIVATE /fsanitize=address)
-      target_link_options(${target} PRIVATE /INCREMENTAL:NO)
+      target_compile_options(${target} PRIVATE /fsanitize=address /Zi)
+      target_link_options(${target} PRIVATE /INCREMENTAL:NO /DEBUG)
     else()
       target_compile_options(${target} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
       target_link_options(${target} PRIVATE -fsanitize=address,undefined)
@@ -139,11 +139,12 @@ set_target_properties(cluster_fabric PROPERTIES
 
 cluster_fabric_strict_options(cluster_fabric)
 
+# std::thread needs the platform thread library wherever the toolchain has one,
+# which includes GCC and Clang on Windows.
+find_package(Threads REQUIRED)
+target_link_libraries(cluster_fabric PRIVATE Threads::Threads)
 if(WIN32)
   target_link_libraries(cluster_fabric PRIVATE ws2_32)
-else()
-  find_package(Threads REQUIRED)
-  target_link_libraries(cluster_fabric PRIVATE Threads::Threads)
 endif()
 
 # ---------------------------------------------------------------------------

@@ -7,11 +7,13 @@
 // real process-death proof: the coordinator fences its incarnation and the
 // evidence it owned becomes revalidation-required.
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -21,7 +23,9 @@
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <windows.h>
 #endif
 
@@ -105,7 +109,9 @@ bool parse_endpoint(const std::string& text, std::string& host, std::uint16_t& p
   return !host.empty();
 }
 
-bool parse_options(int argc, char** argv, Options& options) {
+enum class ParseResult { Run, Help, Invalid };
+
+bool read_options(int argc, char** argv, Options& options) {
   for (int i = 1; i < argc; ++i) {
     const std::string_view arg = argv[i];
     auto next = [&argc, &argv, &i](std::string& target) {
@@ -116,10 +122,7 @@ bool parse_options(int argc, char** argv, Options& options) {
       return true;
     };
     std::string text;
-    if (arg == "--help" || arg == "-h") {
-      usage();
-      return false;
-    } else if (arg == "--cluster") {
+    if (arg == "--cluster") {
       if (!next(options.cluster)) return false;
     } else if (arg == "--coordinator") {
       if (!next(text) || !parse_endpoint(text, options.host, options.port)) {
@@ -142,7 +145,10 @@ bool parse_options(int argc, char** argv, Options& options) {
       options.heartbeat_millis = static_cast<std::int64_t>(value);
     } else if (arg == "--devices") {
       std::uint64_t value = 0;
-      if (!next(text) || !parse_u64(text, value)) return false;
+      if (!next(text) || !parse_u64(text, value) ||
+          value > (std::numeric_limits<std::uint32_t>::max)()) {
+        return false;
+      }
       options.devices = static_cast<std::size_t>(value);
     } else if (arg == "--device-memory") {
       std::uint64_t megabytes = 0;
@@ -158,11 +164,20 @@ bool parse_options(int argc, char** argv, Options& options) {
       options.publish_once = true;
     } else {
       std::cerr << "unknown option: " << arg << "\n";
-      usage();
       return false;
     }
   }
   return options.port != 0;
+}
+
+ParseResult parse_options(int argc, char** argv, Options& options) {
+  for (int i = 1; i < argc; ++i) {
+    const std::string_view arg = argv[i];
+    if (arg == "--help" || arg == "-h") {
+      return ParseResult::Help;
+    }
+  }
+  return read_options(argc, argv, options) ? ParseResult::Run : ParseResult::Invalid;
 }
 
 void install_stop_handler() {
@@ -177,9 +192,10 @@ int main(int argc, char** argv) {
   using namespace cluster_fabric;
 
   Options options;
-  if (!parse_options(argc, argv, options)) {
+  const ParseResult parsed = parse_options(argc, argv, options);
+  if (parsed != ParseResult::Run) {
     usage();
-    return 2;
+    return parsed == ParseResult::Help ? 0 : 2;
   }
   const std::optional<ClusterId> cluster = ClusterId::parse(options.cluster);
   const std::optional<RackId> rack = RackId::parse(options.rack);
@@ -276,11 +292,24 @@ int main(int argc, char** argv) {
   std::cout << "published        : generation " << published.cluster_generation.str()
             << " membership " << published.membership_generation.str() << " lifecycle "
             << to_string(published.lifecycle) << "\n";
-  if (options.supersede_after != 0 && publications >= options.supersede_after) {
+  std::cout.flush();
+  bool superseded_once = false;
+  const auto supersede_when_due = [&]() {
+    if (options.supersede_after == 0 || superseded_once ||
+        publications < options.supersede_after) {
+      return true;
+    }
+    superseded_once = true;
     const MutationResult superseded =
         agent.supersede(RackGeneration::from_raw(options.generation + 1));
     std::cout << "superseded       : " << to_string(superseded.outcome) << " "
               << to_string(superseded.reason) << "\n";
+    std::cout.flush();
+    return superseded.accepted();
+  };
+  if (!supersede_when_due()) {
+    agent.stop();
+    return 5;
   }
 
   if (options.publish_once) {
@@ -288,23 +317,52 @@ int main(int argc, char** argv) {
     return 0;
   }
 
+  // The published evidence expires after --ttl. It is refreshed well before that,
+  // or the rack would drop out of the current composition while its agent lives.
+  using SteadyClock = std::chrono::steady_clock;
+  const std::chrono::milliseconds heartbeat_interval(options.heartbeat_millis);
+  const std::chrono::milliseconds refresh_interval(
+      options.ttl_millis > 0 ? (std::max)(options.ttl_millis / 3, std::int64_t{1}) : 10'000);
+  SteadyClock::time_point next_heartbeat = SteadyClock::now() + heartbeat_interval;
+  SteadyClock::time_point next_refresh = SteadyClock::now() + refresh_interval;
   std::size_t heartbeats = 0;
-  while (!g_stop_requested.load()) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(options.heartbeat_millis));
-    if (g_stop_requested.load()) {
-      break;
+  bool refused = false;
+  while (!g_stop_requested.load() && !refused) {
+    const SteadyClock::time_point now = SteadyClock::now();
+    if (now >= next_refresh) {
+      next_refresh = now + refresh_interval;
+      const MutationResult refreshed = agent.refresh();
+      if (!refreshed.accepted()) {
+        std::cerr << "refresh refused: " << to_string(refreshed.reason) << " "
+                  << refreshed.error.message << "\n";
+        refused = true;
+        continue;
+      }
+      ++publications;
+      refused = !supersede_when_due();
+      continue;
     }
-    const MutationResult beat = agent.heartbeat();
-    if (!beat.accepted()) {
-      std::cerr << "heartbeat refused: " << to_string(beat.reason) << " " << beat.error.message
-                << "\n";
-      break;
+    if (now >= next_heartbeat) {
+      next_heartbeat = now + heartbeat_interval;
+      const MutationResult beat = agent.heartbeat();
+      if (!beat.accepted()) {
+        std::cerr << "heartbeat refused: " << to_string(beat.reason) << " " << beat.error.message
+                  << "\n";
+        refused = true;
+        continue;
+      }
+      ++heartbeats;
+      continue;
     }
-    ++heartbeats;
+    const auto pause = (std::min)(next_heartbeat, next_refresh) - now;
+    std::this_thread::sleep_for(
+        (std::min)(std::chrono::duration_cast<std::chrono::milliseconds>(pause) +
+                       std::chrono::milliseconds(1),
+                   std::chrono::milliseconds(50)));
   }
 
   agent.stop();
   std::cout << "stopped          : publications " << publications << " heartbeats " << heartbeats
             << " state " << to_string(agent.status().state) << "\n";
-  return 0;
+  return refused ? 5 : 0;
 }

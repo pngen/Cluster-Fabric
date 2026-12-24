@@ -85,6 +85,8 @@ struct SnapshotValidation {
   [[nodiscard]] bool ok() const noexcept { return current && consumable; }
   [[nodiscard]] bool requires_revalidation() const noexcept;
   [[nodiscard]] std::string describe() const;
+
+  friend bool operator==(const SnapshotValidation&, const SnapshotValidation&) = default;
 };
 
 /// An immutable view of the authoritative composition at one generation.

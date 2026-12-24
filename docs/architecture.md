@@ -285,9 +285,8 @@ Two facts that contradict the audited comment are recorded here rather than smoo
   calls `persist_now()` at line 1835 inside that scope, and `persist_now()` calls
   `PersistenceStore::save()`, which performs file I/O. The header comment states the lock is
   never held across persistence I/O.
-- `CommitHook::after_publish` is declared (`include/cluster_fabric/coordinator.hpp:127`) but is
-  never invoked; only `before_candidate` and `before_commit` are called
-  (`src/coordinator_engine.cpp:1765` and `1832`).
+- `before_commit` is invoked while `state_mutex` is held; `after_publish` is invoked after it is
+  released.
 
 Socket I/O never happens under `state_mutex`: `send_frame` is called from session workers with
 only the session's `write_mutex` held, and `with_state()` bodies never write to a socket.
@@ -298,8 +297,10 @@ only the session's `write_mutex` held, and `with_state()` bodies never write to 
 (`src/coordinator.cpp:172`). Its behaviour:
 
 1. If a `PersistenceStore` is configured, `load()` is called. `MissingFile` is a normal
-   "fresh cluster" case and is recorded as a note; any other non-OK status is recorded as a
-   rejected container with the persistence status and message in `RecoveryReport`.
+   "fresh cluster" case and is recorded as a note; a damaged container is recorded as a
+   rejected container with the persistence status and message in `RecoveryReport`. `start()`
+   fails, and the container stays as it is, when it cannot be read (`IO_ERROR`), was written by
+   another format version, or belongs to another cluster.
 2. The next `CoordinatorEpoch` is `previous + 1`, where `previous` is the recorded
    `last_coordinator_epoch` when a container loaded, and 1 otherwise. A coordinator without a
    store therefore starts at coordinator epoch 2 in every incarnation and has no memory of earlier

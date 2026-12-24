@@ -6,6 +6,7 @@
 #include "cluster_fabric/snapshot.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -123,7 +124,7 @@ std::string semantic_digest_of(const ClusterState& state) {
   builder.number(state.publication_generation.value());
   builder.number(static_cast<std::uint64_t>(state.lifecycle));
   builder.text(state.topology_record.reason);
-  builder.number(state.topology_record.established_at.millis());
+  builder.number(static_cast<std::uint64_t>(state.topology_record.established_at.millis()));
 
   for (const auto& entry : state.racks) {
     const RackRecord& record = entry.second;
@@ -137,7 +138,7 @@ std::string semantic_digest_of(const ClusterState& state) {
     builder.number(record.authoritative_current ? 1 : 0);
     builder.number(static_cast<std::uint64_t>(record.reference.evidence.provenance));
     builder.number(static_cast<std::uint64_t>(record.reference.evidence.freshness));
-    builder.number(record.reference.evidence.observed_at.millis());
+    builder.number(static_cast<std::uint64_t>(record.reference.evidence.observed_at.millis()));
     builder.text(record.reference.composition.composition_label);
     for (const AcceleratorClassSummary& summary : record.reference.composition.accelerators) {
       builder.number(static_cast<std::uint64_t>(summary.vendor));
@@ -203,7 +204,9 @@ std::string semantic_digest_of(const ClusterState& state) {
       builder.text(quantity.unit);
       builder.number(quantity.value.has_value() ? 1 : 0);
       if (quantity.value.has_value()) {
-        builder.text(std::to_string(*quantity.value));
+        // The exact value: a decimal rendering rounds, so different quantities
+        // would share one digest.
+        builder.number(std::bit_cast<std::uint64_t>(*quantity.value));
       }
       builder.number(static_cast<std::uint64_t>(quantity.provenance));
       builder.number(quantity.aggregated ? 1 : 0);

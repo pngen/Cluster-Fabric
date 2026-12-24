@@ -144,6 +144,10 @@ constexpr std::uint8_t kMaxMutationOutcomeRaw = 3;
 constexpr std::uint8_t kMaxRejectionReasonRaw = 21;
 constexpr std::uint8_t kMaxSnapshotStaleReasonRaw = 24;
 
+/// Travels in place of the boot identity of a rack that names no process
+/// incarnation: every decoder refuses an empty identity.
+constexpr std::string_view kUnknownBootText = "cluster-fabric-unknown";
+
 /// Maximum accelerator classes in one composition summary, matching the bound
 /// enforced when a rack reference is validated.
 constexpr std::size_t kMaxAcceleratorClasses = kMaxCapacityQuantities;
@@ -492,7 +496,7 @@ FrameOutcome decode_frame(std::string_view bytes, std::uint32_t max_payload) {
     return frame_failure(outcome, ProtocolStatus::UnsupportedVersion, "frame",
                          "frame protocol version " + std::to_string(*version) + " is not supported");
   }
-  if (static_cast<std::uint8_t>(*raw_type) > kMaxMessageTypeRaw) {
+  if (*raw_type > kMaxMessageTypeRaw) {
     return frame_failure(outcome, ProtocolStatus::UnknownMessage, "frame",
                          "frame message type " + std::to_string(*raw_type) + " is not declared");
   }
@@ -540,7 +544,7 @@ struct WireWriter {
 struct WireReader {
   ByteReader& reader;
   ProtocolStatus status = ProtocolStatus::Ok;
-  std::string field;
+  std::string field{};
 
   [[nodiscard]] bool ok() const noexcept { return status == ProtocolStatus::Ok; }
 };
@@ -1608,39 +1612,6 @@ void write_constraint(WireWriter& w, const ClusterConstraint& constraint) {
 // Topology
 // ---------------------------------------------------------------------------
 
-void write_topology_record(WireWriter& w, const TopologyEpochRecord& record) {
-  write_counter(w, record.epoch);
-  write_counter(w, record.generation);
-  write_timestamp(w, record.established_at);
-  write_evidence_stamp(w, record.evidence);
-  w.writer.text(record.reason);
-}
-
-[[nodiscard]] std::optional<TopologyEpochRecord> read_topology_record(WireReader& w,
-                                                                     const char* name) {
-  TopologyEpochRecord record;
-  if (!read_counter(w, record.epoch, name)) {
-    return std::nullopt;
-  }
-  if (!read_counter(w, record.generation, name)) {
-    return std::nullopt;
-  }
-  std::int64_t established_at = 0;
-  if (!read_i64(w, established_at, name)) {
-    return std::nullopt;
-  }
-  record.established_at = Timestamp::from_unix_millis(established_at);
-  std::optional<EvidenceStamp> evidence = read_evidence_stamp(w, name);
-  if (!evidence.has_value()) {
-    return std::nullopt;
-  }
-  record.evidence = *evidence;
-  if (!read_string(w, record.reason, name)) {
-    return std::nullopt;
-  }
-  return record;
-}
-
 void write_inter_rack_link(WireWriter& w, const InterRackLink& link) {
   write_identity(w, link.id);
   write_identity(w, link.source);
@@ -2374,7 +2345,7 @@ void write_rack_binding(WireWriter& w, const RackGenerationBinding& binding) {
   write_enum(w, binding.membership);
   write_enum(w, binding.currentness);
   w.writer.boolean(binding.authoritative_current);
-  write_identity(w, binding.boot);
+  w.writer.text(binding.boot.known() ? binding.boot.view() : kUnknownBootText);
 }
 
 [[nodiscard]] std::optional<RackGenerationBinding> read_rack_binding(WireReader& w,
@@ -2402,6 +2373,9 @@ void write_rack_binding(WireWriter& w, const RackGenerationBinding& binding) {
   std::optional<RackAgentBootId> boot = read_identity_value<RackAgentBootId>(w, name);
   if (!boot.has_value()) {
     return std::nullopt;
+  }
+  if (boot->view() == kUnknownBootText) {
+    boot = RackAgentBootId{};
   }
   return RackGenerationBinding{std::move(*rack), *generation, membership, currentness,
                                authoritative_current, std::move(*boot)};

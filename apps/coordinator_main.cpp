@@ -22,7 +22,9 @@
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <windows.h>
 #endif
 
@@ -91,7 +93,9 @@ bool parse_size(const std::string& text, std::size_t& out) {
   return true;
 }
 
-bool parse_options(int argc, char** argv, Options& options) {
+enum class ParseResult { Run, Help, Invalid };
+
+bool read_options(int argc, char** argv, Options& options) {
   for (int i = 1; i < argc; ++i) {
     const std::string_view arg = argv[i];
     auto next = [&argc, &argv, &i](std::string& target) {
@@ -101,10 +105,6 @@ bool parse_options(int argc, char** argv, Options& options) {
       target = argv[++i];
       return true;
     };
-    if (arg == "--help" || arg == "-h") {
-      usage();
-      return false;
-    }
     if (arg == "--cluster") {
       if (!next(options.cluster)) return false;
     } else if (arg == "--bind") {
@@ -130,11 +130,20 @@ bool parse_options(int argc, char** argv, Options& options) {
       options.quiet = true;
     } else {
       std::cerr << "unknown option: " << arg << "\n";
-      usage();
       return false;
     }
   }
   return true;
+}
+
+ParseResult parse_options(int argc, char** argv, Options& options) {
+  for (int i = 1; i < argc; ++i) {
+    const std::string_view arg = argv[i];
+    if (arg == "--help" || arg == "-h") {
+      return ParseResult::Help;
+    }
+  }
+  return read_options(argc, argv, options) ? ParseResult::Run : ParseResult::Invalid;
 }
 
 }  // namespace
@@ -143,8 +152,10 @@ int main(int argc, char** argv) {
   using namespace cluster_fabric;
 
   Options options;
-  if (!parse_options(argc, argv, options)) {
-    return 2;
+  const ParseResult parsed = parse_options(argc, argv, options);
+  if (parsed != ParseResult::Run) {
+    usage();
+    return parsed == ParseResult::Help ? 0 : 2;
   }
   const std::optional<ClusterId> cluster = ClusterId::parse(options.cluster);
   if (!cluster.has_value()) {
@@ -180,6 +191,29 @@ int main(int argc, char** argv) {
   }
 
   const RecoveryReport& recovery = coordinator.recovery();
+  // The cluster is declared before the port is announced: a peer that connects to
+  // an undeclared cluster is refused.
+  std::string declared_epoch;
+  if (!coordinator.state_copy().epoch.known()) {
+    MutationRequest request;
+    request.kind = MutationKind::DeclareCluster;
+    request.cluster = *cluster;
+    request.authority.cluster_epoch = ClusterEpoch::from_raw(1);
+    request.authority.coordinator_epoch = recovery.current_coordinator_epoch;
+    request.declared_lifecycle = ClusterLifecycle::Forming;
+    request.readiness_contract = config.readiness_contract;
+    request.reason = "coordinator_process_start";
+    request.evidence = EvidenceStamp::make(EvidenceProvenance::Reported, default_clock().now(), 0);
+    const MutationResult declared = coordinator.submit(request);
+    if (!declared.accepted()) {
+      std::cerr << "cluster declaration refused: " << to_string(declared.reason) << " "
+                << declared.error.message << "\n";
+      coordinator.stop();
+      return 4;
+    }
+    declared_epoch = declared.cluster_epoch.str();
+  }
+
   if (!options.quiet) {
     std::cout << "cluster_fabric_coordinator " << version_banner() << "\n";
     std::cout << "cluster          : " << cluster->value() << "\n";
@@ -198,32 +232,13 @@ int main(int argc, char** argv) {
     for (const std::string& note : recovery.notes) {
       std::cout << "note             : " << note << "\n";
     }
+    if (!declared_epoch.empty()) {
+      std::cout << "declared         : cluster epoch " << declared_epoch << "\n";
+    }
     std::cout.flush();
   } else {
     std::cout << coordinator.port() << "\n";
     std::cout.flush();
-  }
-
-  if (!coordinator.state_copy().epoch.known()) {
-    MutationRequest request;
-    request.kind = MutationKind::DeclareCluster;
-    request.cluster = *cluster;
-    request.authority.cluster_epoch = ClusterEpoch::from_raw(1);
-    request.authority.coordinator_epoch = recovery.current_coordinator_epoch;
-    request.declared_lifecycle = ClusterLifecycle::Forming;
-    request.readiness_contract = config.readiness_contract;
-    request.reason = "coordinator_process_start";
-    request.evidence = EvidenceStamp::make(EvidenceProvenance::Reported, default_clock().now(), 0);
-    const MutationResult declared = coordinator.submit(request);
-    if (!declared.accepted() && !options.quiet) {
-      std::cerr << "cluster declaration refused: " << to_string(declared.reason) << " "
-                << declared.error.message << "\n";
-      return 4;
-    }
-    if (!options.quiet) {
-      std::cout << "declared         : cluster epoch " << declared.cluster_epoch.str() << "\n";
-      std::cout.flush();
-    }
   }
 
   install_stop_handler();

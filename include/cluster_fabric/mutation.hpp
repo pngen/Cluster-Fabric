@@ -140,6 +140,8 @@ struct MutationRequest {
 
   /// Bounded textual rendering used by diagnostics and the CLI.
   [[nodiscard]] std::string describe() const;
+
+  friend bool operator==(const MutationRequest&, const MutationRequest&) = default;
 };
 
 enum class MutationOutcome : std::uint8_t {
@@ -211,6 +213,8 @@ struct MutationResult {
   [[nodiscard]] static MutationResult rejected(RejectionReason reason, ErrorStage stage,
                                                std::string subject, std::string detail,
                                                std::string reason_code = std::string());
+
+  friend bool operator==(const MutationResult&, const MutationResult&) = default;
 };
 
 }  // namespace cluster_fabric

@@ -171,9 +171,9 @@ Fencing is what makes process death safe.
   `FencedAuthority` record is appended; the cluster generation and the health generation are
   advanced; and the result is persisted. The fenced set is sorted by boot identity and is never
   cleared, so the incarnation can never publish again.
-- Two facts worth stating plainly: `fence_on_disconnect` is only read to choose the fence
-  *reason* string. The header documents an alternative behaviour ("when false the rack is marked
-  DEGRADED ..."), but the implementation fences in both cases. And because fencing is a commit, a
+- When `fence_on_disconnect` is false the incarnation is not fenced: its rack evidence and link
+  evidence become `STALE`, the rack health becomes `DEGRADED`, and the same incarnation may
+  reconnect and publish again. Because fencing is a commit, a
   coordinator that is stopping drains and rejects pending requests rather than persisting fences
   (`src/coordinator_network.cpp:798`).
 

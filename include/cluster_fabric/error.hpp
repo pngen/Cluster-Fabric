@@ -77,6 +77,8 @@ struct StructuredError {
 
   /// Deterministic single-line rendering used by the CLI and by logs.
   [[nodiscard]] std::string describe() const;
+
+  friend bool operator==(const StructuredError&, const StructuredError&) = default;
 };
 
 }  // namespace cluster_fabric

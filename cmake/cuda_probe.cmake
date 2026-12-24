@@ -56,9 +56,15 @@ set_target_properties(cluster_fabric_cuda PROPERTIES
   WINDOWS_EXPORT_ALL_SYMBOLS ON
   OUTPUT_NAME cluster_fabric_cuda)
 
-target_compile_options(cluster_fabric_cuda PRIVATE
-  $<$<COMPILE_LANGUAGE:CXX>:/W4 /WX /permissive- /EHsc /utf-8 /Zc:__cplusplus>
-  $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/W4,/WX,/permissive-,/EHsc,/utf-8,/Zc:__cplusplus>)
+if(MSVC)
+  target_compile_options(cluster_fabric_cuda PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:/W4 /WX /permissive- /EHsc /utf-8 /Zc:__cplusplus>
+    $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/W4,/WX,/permissive-,/EHsc,/utf-8,/Zc:__cplusplus>)
+else()
+  target_compile_options(cluster_fabric_cuda PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Werror>
+    $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra>)
+endif()
 
 target_link_libraries(cluster_fabric_cuda PUBLIC CUDA::cudart)
 

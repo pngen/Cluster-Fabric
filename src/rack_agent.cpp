@@ -31,7 +31,9 @@
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #else
@@ -60,6 +62,12 @@ std::string_view to_string(RackAgentState value) noexcept {
 namespace {
 
 enum class TransferResult { Ok, Closed, Error, Stopped };
+
+#if defined(MSG_NOSIGNAL)
+constexpr int kSendFlags = MSG_NOSIGNAL;
+#else
+constexpr int kSendFlags = 0;
+#endif
 
 /// Waits until the handle is readable. The poll interval exists only so a
 /// blocked read can observe the stop flag; it is not an operation timeout.
@@ -114,7 +122,7 @@ enum class TransferResult { Ok, Closed, Error, Stopped };
   std::size_t sent = 0;
   while (sent < bytes.size()) {
     const int chunk =
-        ::send(handle, bytes.data() + sent, static_cast<int>(bytes.size() - sent), 0);
+        ::send(handle, bytes.data() + sent, static_cast<int>(bytes.size() - sent), kSendFlags);
     if (chunk <= 0) {
 #if defined(_WIN32)
       if (chunk < 0 && WSAGetLastError() == WSAEINTR) {
@@ -187,16 +195,22 @@ struct RackAgent::Impl {
   void record_failure(ProtocolStatus transport, RejectionReason reason, std::string detail);
   void record_rejection(RejectionReason reason, std::string detail);
   void clear_rejection() noexcept;
+  /// A connection that failed once cannot carry another exchange: the next
+  /// connect() must build a new one.
+  void drop_transport() noexcept;
   [[nodiscard]] MutationResult transport_result(ErrorStage stage) const;
 
   [[nodiscard]] bool send_frame(MessageType type, const std::string& payload);
   [[nodiscard]] bool read_frame(MessageType expected, FrameOutcome& out);
   [[nodiscard]] bool submit_request(const MutationRequest& request, MutationResult& out);
+  [[nodiscard]] bool exchange_request(const MutationRequest& request, MutationResult& out);
   void observe(const MutationResult& result);
   [[nodiscard]] bool publish_topology(Timestamp observed_at);
 
   bool connect();
+  [[nodiscard]] bool establish();
   [[nodiscard]] MutationResult publish();
+  [[nodiscard]] MutationResult refresh();
   [[nodiscard]] MutationResult supersede(RackGeneration new_generation);
   [[nodiscard]] MutationResult revalidate();
   [[nodiscard]] MutationResult heartbeat();
@@ -350,6 +364,17 @@ void RackAgent::Impl::clear_rejection() noexcept {
   status.detail.clear();
 }
 
+void RackAgent::Impl::drop_transport() noexcept {
+  if (handle != detail::kInvalidSocket) {
+    detail::shutdown_socket(handle);
+    detail::close_socket(handle);
+    handle = detail::kInvalidSocket;
+  }
+  registered = false;
+  status.registered = false;
+  status.connected = false;
+}
+
 MutationResult RackAgent::Impl::transport_result(ErrorStage stage) const {
   const RejectionReason reason = status.transport == ProtocolStatus::NotConnected
                                      ? RejectionReason::NotReady
@@ -374,6 +399,7 @@ bool RackAgent::Impl::send_frame(MessageType type, const std::string& payload) {
   if (!send_all(handle, frame)) {
     record_failure(ProtocolStatus::IoError, RejectionReason::Internal,
                    std::string("send failed: ") + detail::socket_error_text());
+    drop_transport();
     return false;
   }
   return true;
@@ -386,12 +412,14 @@ bool RackAgent::Impl::read_frame(MessageType expected, FrameOutcome& out) {
   if (header_result == TransferResult::Stopped) {
     record_failure(ProtocolStatus::NotConnected, RejectionReason::NotReady,
                    "transport was stopped while waiting for a response");
+    drop_transport();
     return false;
   }
   if (header_result != TransferResult::Ok) {
     record_failure(ProtocolStatus::ConnectionClosed, RejectionReason::Internal,
                    std::string("the coordinator closed the session: ") +
                        detail::socket_error_text());
+    drop_transport();
     return false;
   }
   FrameOutcome frame = decode_frame(std::string_view(header_bytes, sizeof(header_bytes)));
@@ -400,6 +428,7 @@ bool RackAgent::Impl::read_frame(MessageType expected, FrameOutcome& out) {
     if (payload_length > kMaxFramePayloadBytes) {
       record_failure(ProtocolStatus::OversizedFrame, RejectionReason::Malformed,
                      "declared payload exceeds the configured maximum");
+      drop_transport();
       return false;
     }
     std::string buffer(header_bytes, sizeof(header_bytes));
@@ -410,6 +439,7 @@ bool RackAgent::Impl::read_frame(MessageType expected, FrameOutcome& out) {
     if (body_result != TransferResult::Ok) {
       record_failure(ProtocolStatus::TruncatedPayload, RejectionReason::Internal,
                      "the response payload did not arrive in full");
+      drop_transport();
       return false;
     }
     frame = decode_frame(buffer);
@@ -418,6 +448,7 @@ bool RackAgent::Impl::read_frame(MessageType expected, FrameOutcome& out) {
     record_failure(frame.status, RejectionReason::Malformed,
                    frame.error.message.empty() ? std::string(to_string(frame.status))
                                                : frame.error.message);
+    drop_transport();
     return false;
   }
   if (frame.header.type == MessageType::Error) {
@@ -431,6 +462,7 @@ bool RackAgent::Impl::read_frame(MessageType expected, FrameOutcome& out) {
     record_failure(ProtocolStatus::UnknownMessage, RejectionReason::Malformed,
                    std::string("expected ") + std::string(to_string(expected)) +
                        " but received " + std::string(to_string(frame.header.type)));
+    drop_transport();
     return false;
   }
   out = std::move(frame);
@@ -438,6 +470,29 @@ bool RackAgent::Impl::read_frame(MessageType expected, FrameOutcome& out) {
 }
 
 bool RackAgent::Impl::submit_request(const MutationRequest& request, MutationResult& out) {
+  if (!exchange_request(request, out)) {
+    return false;
+  }
+  if (out.reason != RejectionReason::StaleTopologyEpoch || !out.topology_epoch.known() ||
+      out.topology_epoch == request.authority.topology_epoch) {
+    return true;
+  }
+  // Another authority superseded the topology. What this agent says about its own
+  // rack is not bound to a topology, so it is repeated under the current epoch; a
+  // link or a domain has to be observed again.
+  status.topology_epoch = out.topology_epoch;
+  status.topology_generation = out.topology_generation;
+  if (request.kind != MutationKind::AddRack && request.kind != MutationKind::UpdateRackGeneration &&
+      request.kind != MutationKind::PublishHealthCurrentness) {
+    return true;
+  }
+  MutationRequest again = request;
+  again.authority.topology_epoch = status.topology_epoch;
+  again.authority.topology_generation = status.topology_generation;
+  return exchange_request(again, out);
+}
+
+bool RackAgent::Impl::exchange_request(const MutationRequest& request, MutationResult& out) {
   PublishRequestMessage message;
   message.request = request;
   const std::string payload = encode_publish_request(message);
@@ -489,7 +544,7 @@ bool RackAgent::Impl::publish_topology(Timestamp observed_at) {
   bool transport_ok = true;
   bool recorded = false;
 
-  const auto attempt = [this, observed_at, &transport_ok, &recorded](MutationRequest request) {
+  const auto attempt = [this, &transport_ok, &recorded](const MutationRequest& request) {
     MutationResult result;
     if (!submit_request(request, result)) {
       transport_ok = false;
@@ -510,10 +565,44 @@ bool RackAgent::Impl::publish_topology(Timestamp observed_at) {
                                config.publication_ttl_millis);
   };
 
-  // Configured order: inter-rack links, then failure domains, then placement
-  // domains. Only link payloads carry a topology epoch; every payload that has
-  // a domain header receives the latest authoritative cluster and coordinator
-  // epochs.
+  // Failure domains first: a link may reference them, and a reference to a domain
+  // that is not published yet is refused. Only link payloads carry a topology
+  // epoch; every payload that has a domain header receives the latest
+  // authoritative cluster and coordinator epochs.
+  for (const FailureDomain& configured : config.failure_domains) {
+    if (!transport_ok) {
+      break;
+    }
+    const PublicationGeneration used = take_publication();
+    status.publication = used;
+    MutationRequest request = make_request(MutationKind::PublishFailureDomain, used, observed_at);
+    request.reason = "rack_agent_topology_publication";
+    FailureDomain domain = configured;
+    domain.header.cluster_epoch = status.cluster_epoch;
+    domain.header.coordinator_epoch = status.coordinator_epoch;
+    domain.header.evidence = stamp_evidence();
+    domain.header.publisher = config.publisher;
+    request.failure_domain = std::move(domain);
+    attempt(request);
+  }
+
+  for (const PlacementDomain& configured : config.placement_domains) {
+    if (!transport_ok) {
+      break;
+    }
+    const PublicationGeneration used = take_publication();
+    status.publication = used;
+    MutationRequest request = make_request(MutationKind::PublishPlacementDomain, used, observed_at);
+    request.reason = "rack_agent_topology_publication";
+    PlacementDomain domain = configured;
+    domain.header.cluster_epoch = status.cluster_epoch;
+    domain.header.coordinator_epoch = status.coordinator_epoch;
+    domain.header.evidence = stamp_evidence();
+    domain.header.publisher = config.publisher;
+    request.placement_domain = std::move(domain);
+    attempt(request);
+  }
+
   for (const InterRackLink& configured : config.links) {
     if (!transport_ok) {
       break;
@@ -533,47 +622,21 @@ bool RackAgent::Impl::publish_topology(Timestamp observed_at) {
     link.publication = used;
     link.boot = boot;
     request.link = std::move(link);
-    attempt(std::move(request));
-  }
-
-  for (const FailureDomain& configured : config.failure_domains) {
-    if (!transport_ok) {
-      break;
-    }
-    const PublicationGeneration used = take_publication();
-    status.publication = used;
-    MutationRequest request = make_request(MutationKind::PublishFailureDomain, used, observed_at);
-    request.reason = "rack_agent_topology_publication";
-    FailureDomain domain = configured;
-    domain.header.cluster_epoch = status.cluster_epoch;
-    domain.header.coordinator_epoch = status.coordinator_epoch;
-    domain.header.evidence = stamp_evidence();
-    domain.header.publisher = config.publisher;
-    request.failure_domain = std::move(domain);
-    attempt(std::move(request));
-  }
-
-  for (const PlacementDomain& configured : config.placement_domains) {
-    if (!transport_ok) {
-      break;
-    }
-    const PublicationGeneration used = take_publication();
-    status.publication = used;
-    MutationRequest request = make_request(MutationKind::PublishPlacementDomain, used, observed_at);
-    request.reason = "rack_agent_topology_publication";
-    PlacementDomain domain = configured;
-    domain.header.cluster_epoch = status.cluster_epoch;
-    domain.header.coordinator_epoch = status.coordinator_epoch;
-    domain.header.evidence = stamp_evidence();
-    domain.header.publisher = config.publisher;
-    request.placement_domain = std::move(domain);
-    attempt(std::move(request));
+    attempt(request);
   }
 
   return transport_ok;
 }
 
 bool RackAgent::Impl::connect() {
+  if (establish()) {
+    return true;
+  }
+  drop_transport();
+  return false;
+}
+
+bool RackAgent::Impl::establish() {
   if (stopped) {
     record_failure(ProtocolStatus::NotRunning, RejectionReason::NotReady,
                    "rack agent transport is stopped");
@@ -797,6 +860,39 @@ MutationResult RackAgent::Impl::publish() {
   return result;
 }
 
+MutationResult RackAgent::Impl::refresh() {
+  if (!transport_ready()) {
+    record_failure(ProtocolStatus::NotConnected, RejectionReason::NotReady,
+                   "transport is not connected");
+    return transport_result(ErrorStage::Transport);
+  }
+  status.state = RackAgentState::Publishing;
+  const Timestamp observed_at = now();
+  const PublicationGeneration used = take_publication();
+  status.publication = used;
+  MutationRequest request = make_request(MutationKind::PublishHealthCurrentness, used, observed_at);
+  request.reason = "rack_agent_refresh";
+  request.health = config.health;
+
+  MutationResult result;
+  if (!submit_request(request, result)) {
+    return result;
+  }
+  if (!result.accepted()) {
+    record_rejection(result.reason, describe_result(result));
+    status.state = RackAgentState::Ready;
+    return result;
+  }
+  observe(result);
+  clear_rejection();
+  if (!publish_topology(observed_at)) {
+    status.state = RackAgentState::Failed;
+    return transport_result(ErrorStage::Transport);
+  }
+  status.state = RackAgentState::Ready;
+  return result;
+}
+
 MutationResult RackAgent::Impl::supersede(RackGeneration new_generation) {
   if (!transport_ready()) {
     record_failure(ProtocolStatus::NotConnected, RejectionReason::NotReady,
@@ -834,9 +930,13 @@ MutationResult RackAgent::Impl::supersede(RackGeneration new_generation) {
 }
 
 MutationResult RackAgent::Impl::revalidate() {
+  // The coordinator revalidates evidence that is current again, so it has to be
+  // republished first.
+  const MutationResult republished = publish();
+  if (!republished.accepted()) {
+    return republished;
+  }
   if (!transport_ready()) {
-    record_failure(ProtocolStatus::NotConnected, RejectionReason::NotReady,
-                   "transport is not connected");
     return transport_result(ErrorStage::Transport);
   }
   status.state = RackAgentState::Publishing;
@@ -879,10 +979,8 @@ MutationResult RackAgent::Impl::revalidate() {
                                     response.detail, "revalidation_refused");
   }
 
-  // The revalidation response carries no epochs, so authority is refreshed
-  // from the republish that follows it.
   lifecycle = response.lifecycle;
-  status.state = RackAgentState::Publishing;
+  status.state = RackAgentState::Ready;
   MutationResult result;
   result.outcome = MutationOutcome::Accepted;
   result.reason = RejectionReason::None;
@@ -900,10 +998,6 @@ MutationResult RackAgent::Impl::revalidate() {
                          "rack evidence is current under the observed authority");
   result.explanation.sort_factors();
   result.explanation.bound_factors();
-  const MutationResult republished = publish();
-  if (!republished.accepted()) {
-    record_rejection(republished.reason, describe_result(republished));
-  }
   return result;
 }
 
@@ -1095,6 +1189,8 @@ RackAgent::~RackAgent() {
 bool RackAgent::connect() { return impl_->connect(); }
 
 MutationResult RackAgent::publish() { return impl_->publish(); }
+
+MutationResult RackAgent::refresh() { return impl_->refresh(); }
 
 MutationResult RackAgent::supersede(RackGeneration new_generation) {
   return impl_->supersede(new_generation);

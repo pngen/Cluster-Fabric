@@ -37,11 +37,13 @@ Timestamp ClusterCoordinator::Impl::now() const {
 
 ClusterState ClusterCoordinator::Impl::state_copy() {
   std::lock_guard<std::mutex> lock(state_mutex);
+  expire_evidence(now());
   return canonical;
 }
 
 ClusterSnapshot ClusterCoordinator::Impl::make_snapshot() {
   std::lock_guard<std::mutex> lock(state_mutex);
+  expire_evidence(now());
   ++snapshots_built;
   return ClusterSnapshot::capture(canonical);
 }
@@ -89,7 +91,8 @@ MutationResult ClusterCoordinator::Impl::submit(const MutationRequest& request) 
   return slot->result;
 }
 
-bool ClusterCoordinator::Impl::load_durable_state() {
+StructuredError ClusterCoordinator::Impl::load_durable_state() {
+  std::lock_guard<std::mutex> lock(state_mutex);
   recovery = RecoveryReport{};
   recovery.attempted = store != nullptr;
   const Timestamp started = now();
@@ -116,7 +119,30 @@ bool ClusterCoordinator::Impl::load_durable_state() {
         recovery.notes.push_back(outcome.error.message);
       }
       recovery.status = outcome.status;
+      std::sort(recovery.notes.begin(), recovery.notes.end());
+      if (outcome.status == PersistenceStatus::IoError ||
+          outcome.status == PersistenceStatus::UnsupportedVersion) {
+        // The container is not known to be damaged, only out of reach for this
+        // process. Starting fresh would let the first commit replace it.
+        return StructuredError::make(ErrorCategory::Persistence, ErrorStage::Recover,
+                                     "durable_state_unavailable",
+                                     "the durable container exists but cannot be used: " +
+                                         std::string(to_string(outcome.status)) + " " +
+                                         outcome.error.message);
+      }
     }
+  }
+  if (have_persisted && config.cluster.known() && persisted.id != config.cluster) {
+    recovery.loaded = false;
+    return StructuredError::make(ErrorCategory::Persistence, ErrorStage::Recover, "wrong_cluster",
+                                 "the durable container belongs to cluster " +
+                                     persisted.id.value() + " but this coordinator serves " +
+                                     config.cluster.value());
+  }
+  // A coordinator object that is started again never reuses an epoch that it has
+  // already handed out.
+  if (previous < canonical.coordinator_epoch) {
+    previous = canonical.coordinator_epoch;
   }
 
   CoordinatorEpoch next = previous.known() ? previous.next().value_or(previous) : CoordinatorEpoch::from_raw(1);
@@ -139,12 +165,25 @@ bool ClusterCoordinator::Impl::load_durable_state() {
   }
   indexes_valid = false;
   ++state_version;
+  next_expiry_millis = 0;
 
   if (!recovery.loaded) {
     recovery.revalidation_required = false;
   }
   std::sort(recovery.notes.begin(), recovery.notes.end());
-  return true;
+  if (have_persisted) {
+    // The new epoch fences everything authored before this start. It must be on
+    // disk before anybody learns it: an incarnation that dies without a commit
+    // would otherwise hand the same epoch to its successor.
+    MutationResult saved;
+    if (!persist_now(saved)) {
+      return StructuredError::make(ErrorCategory::Persistence, ErrorStage::Persist,
+                                   "epoch_not_durable",
+                                   "the advanced coordinator epoch could not be made durable: " +
+                                       saved.error.message);
+    }
+  }
+  return StructuredError::none();
 }
 
 // ---------------------------------------------------------------------------
@@ -170,6 +209,7 @@ CoordinatorStartOutcome ClusterCoordinator::start() {
                                           "coordinator implementation is missing");
     return outcome;
   }
+  std::lock_guard<std::mutex> lifecycle(impl_->lifecycle_mutex);
   if (impl_->commit_thread.joinable() || impl_->accepting.load()) {
     CoordinatorStartOutcome outcome;
     outcome.status = ProtocolStatus::AlreadyRunning;
@@ -184,7 +224,14 @@ CoordinatorStartOutcome ClusterCoordinator::start() {
                                           "socket_init_failed", detail::socket_error_text());
     return outcome;
   }
-  (void)impl_->load_durable_state();
+  StructuredError recovered = impl_->load_durable_state();
+  if (!recovered.ok()) {
+    CoordinatorStartOutcome outcome;
+    outcome.status = recovered.reason == "wrong_cluster" ? ProtocolStatus::Rejected
+                                                         : ProtocolStatus::IoError;
+    outcome.error = std::move(recovered);
+    return outcome;
+  }
 
   {
     std::lock_guard<std::mutex> lock(impl_->queue_mutex);
@@ -248,7 +295,7 @@ MutationResult ClusterCoordinator::submit(const MutationRequest& request) {
 }
 
 bool ClusterCoordinator::fence_boot(const RackAgentBootId& boot, std::string_view reason) {
-  if (impl_ == nullptr) {
+  if (impl_ == nullptr || !boot.known()) {
     return false;
   }
   {

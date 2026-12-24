@@ -18,7 +18,15 @@ set(CLUSTER_FABRIC_TEST_AREAS
   test_race_deterministic
   test_process_death
   test_cuda_probe
-  test_cli)
+  test_cli
+  test_contract)
+
+# Real child processes are created through the Windows API.
+if(WIN32)
+  list(APPEND CLUSTER_FABRIC_TEST_AREAS test_transport_contract)
+else()
+  list(REMOVE_ITEM CLUSTER_FABRIC_TEST_AREAS test_process_death)
+endif()
 
 foreach(area IN LISTS CLUSTER_FABRIC_TEST_AREAS)
   # A missing source file is skipped rather than failing configuration, which
@@ -35,6 +43,11 @@ foreach(area IN LISTS CLUSTER_FABRIC_TEST_AREAS)
     if(CLUSTER_FABRIC_CUDA_ENABLED)
       target_link_libraries(${area} PRIVATE cluster_fabric::cluster_fabric_cuda)
       target_compile_definitions(${area} PRIVATE CLUSTER_FABRIC_TEST_HAS_CUDA=1)
+    endif()
+    if(area STREQUAL "test_transport_contract")
+      target_link_libraries(${area} PRIVATE ws2_32)
+      add_dependencies(${area} cluster_fabric_coordinator cluster_fabric_rack_agent
+        cluster_fabric_inspect)
     endif()
     add_test(NAME ${area} COMMAND ${area})
     set_tests_properties(${area} PROPERTIES

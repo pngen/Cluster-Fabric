@@ -814,7 +814,7 @@ ProtocolStatus expected_status_for_corruption(std::string_view frame, std::uint3
   if (read_le16(frame, 4) != kProtocolVersion) {
     return ProtocolStatus::UnsupportedVersion;
   }
-  if (static_cast<std::uint8_t>(read_le16(frame, 6)) > 16u) {
+  if (read_le16(frame, 6) > 16u) {
     return ProtocolStatus::UnknownMessage;
   }
   const std::uint32_t declared = read_le32(frame, 20);

@@ -6,6 +6,7 @@
 #include "cluster_fabric/persistence.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
@@ -23,10 +24,16 @@
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <windows.h>
 #else
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
+
+#include <cerrno>
 #endif
 
 namespace cluster_fabric {
@@ -70,6 +77,82 @@ inline constexpr std::size_t kContainerHeaderBytes = 16;
 #else
   return static_cast<std::uint64_t>(getpid());
 #endif
+}
+
+enum class WriteStatus { Ok, Unavailable, Failed };
+
+/// Writes the whole container and forces it to stable storage. The replace that
+/// follows is atomic only for content that has already reached the disk.
+[[nodiscard]] WriteStatus write_durable(const std::string& path, std::string_view bytes) {
+#if defined(_WIN32)
+  const HANDLE file = CreateFileA(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                  FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file == INVALID_HANDLE_VALUE) {
+    return WriteStatus::Unavailable;
+  }
+  bool ok = true;
+  while (ok && !bytes.empty()) {
+    const DWORD chunk = static_cast<DWORD>((std::min)(bytes.size(), std::size_t{1} << 24));
+    DWORD written = 0;
+    ok = WriteFile(file, bytes.data(), chunk, &written, nullptr) != 0 && written != 0;
+    bytes.remove_prefix(ok ? static_cast<std::size_t>(written) : std::size_t{0});
+  }
+  ok = ok && FlushFileBuffers(file) != 0;
+  ok = CloseHandle(file) != 0 && ok;
+  return ok ? WriteStatus::Ok : WriteStatus::Failed;
+#else
+  const int file = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  if (file < 0) {
+    return WriteStatus::Unavailable;
+  }
+  bool ok = true;
+  while (ok && !bytes.empty()) {
+    const ssize_t written = ::write(file, bytes.data(), bytes.size());
+    if (written < 0 && errno == EINTR) {
+      continue;
+    }
+    ok = written > 0;
+    bytes.remove_prefix(ok ? static_cast<std::size_t>(written) : std::size_t{0});
+  }
+  ok = ok && ::fsync(file) == 0;
+  ok = ::close(file) == 0 && ok;
+  return ok ? WriteStatus::Ok : WriteStatus::Failed;
+#endif
+}
+
+/// True only when nothing exists at the path. A container that exists but cannot
+/// be opened is not a missing one: treating it as a fresh start would let the
+/// next commit replace it.
+[[nodiscard]] bool container_absent(const std::string& path) {
+#if defined(_WIN32)
+  if (GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+    return false;
+  }
+  const DWORD error = GetLastError();
+  return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+#else
+  struct stat status {};
+  return ::stat(path.c_str(), &status) != 0 && (errno == ENOENT || errno == ENOTDIR);
+#endif
+}
+
+/// Encodes the state and proves that the container can be loaded again. A
+/// container that this build would reject must never replace one that it accepts.
+[[nodiscard]] EncodeOutcome encode_loadable_state(const PersistedState& state) {
+  EncodeOutcome encoded = encode_persisted_state(state);
+  if (!encoded.ok()) {
+    return encoded;
+  }
+  const PersistedDecodeOutcome decoded = decode_persisted_state(encoded.bytes);
+  if (!decoded.ok()) {
+    encoded.status = decoded.status == PersistenceStatus::Ok ? PersistenceStatus::InvalidState
+                                                             : decoded.status;
+    encoded.error = StructuredError::make(
+        ErrorCategory::Persistence, ErrorStage::Encode, std::string(to_string(encoded.status)),
+        "durable state could not be loaded again: " + decoded.error.message);
+    encoded.bytes.clear();
+  }
+  return encoded;
 }
 
 void write_stamp(ByteWriter& writer, const EvidenceStamp& stamp) {
@@ -1774,7 +1857,9 @@ PersistedDecodeOutcome decode_persisted_state(std::string_view bytes) {
                                           "truncated_body", "fenced authority block is missing");
     return outcome;
   }
-  if (*fenced_count > kMaxRacksPerCluster) {
+  // Every incarnation that ever died stays fenced, so this list outgrows the
+  // racks. It is bounded like any other record list.
+  if (*fenced_count > kMaxDecodedRecords) {
     outcome.status = PersistenceStatus::AbsurdCount;
     outcome.error = StructuredError::make(ErrorCategory::Persistence, ErrorStage::Decode,
                                           "absurd_count", "fenced authority count exceeds the bound");
@@ -2192,7 +2277,7 @@ PersistenceStore::SaveOutcome FilePersistenceStore::save(const PersistedState& s
                                           "empty_path", "no persistence path was configured");
     return outcome;
   }
-  const EncodeOutcome encoded = encode_persisted_state(state);
+  const EncodeOutcome encoded = encode_loadable_state(state);
   if (!encoded.ok()) {
     outcome.status = encoded.status;
     outcome.error = encoded.error;
@@ -2204,26 +2289,21 @@ PersistenceStore::SaveOutcome FilePersistenceStore::save(const PersistedState& s
   temporary_path_ = path_ + ".tmp-" + std::to_string(process_identifier()) + "-" +
                     std::to_string(temporary_counter_);
 
-  {
-    std::ofstream stream(temporary_path_, std::ios::binary | std::ios::trunc);
-    if (!stream.is_open()) {
-      outcome.status = PersistenceStatus::TempFileUnavailable;
-      outcome.error = StructuredError::make(ErrorCategory::Persistence, ErrorStage::Persist,
-                                            "temp_file_unavailable",
-                                            "could not open the temporary container for writing");
-      discard_temporary();
-      return outcome;
-    }
-    stream.write(encoded.bytes.data(), static_cast<std::streamsize>(encoded.bytes.size()));
-    stream.flush();
-    if (!stream.good()) {
-      outcome.status = PersistenceStatus::IoError;
-      outcome.error = StructuredError::make(ErrorCategory::Persistence, ErrorStage::Persist,
-                                            "write_failed", "temporary container write failed");
-      stream.close();
-      discard_temporary();
-      return outcome;
-    }
+  const WriteStatus written = write_durable(temporary_path_, encoded.bytes);
+  if (written == WriteStatus::Unavailable) {
+    outcome.status = PersistenceStatus::TempFileUnavailable;
+    outcome.error = StructuredError::make(ErrorCategory::Persistence, ErrorStage::Persist,
+                                          "temp_file_unavailable",
+                                          "could not open the temporary container for writing");
+    discard_temporary();
+    return outcome;
+  }
+  if (written != WriteStatus::Ok) {
+    outcome.status = PersistenceStatus::IoError;
+    outcome.error = StructuredError::make(ErrorCategory::Persistence, ErrorStage::Persist,
+                                          "write_failed", "temporary container write failed");
+    discard_temporary();
+    return outcome;
   }
 
 #if defined(_WIN32)
@@ -2262,6 +2342,13 @@ PersistenceStore::LoadOutcome FilePersistenceStore::load() {
     return outcome;
   }
   std::ifstream stream(path_, std::ios::binary);
+  if (!stream.is_open() && !container_absent(path_)) {
+    outcome.status = PersistenceStatus::IoError;
+    outcome.error = StructuredError::make(ErrorCategory::Persistence, ErrorStage::Recover,
+                                          "unreadable_container",
+                                          "a durable container exists but cannot be opened");
+    return outcome;
+  }
   if (!stream.is_open()) {
     outcome.status = PersistenceStatus::MissingFile;
     outcome.error = StructuredError::make(ErrorCategory::Persistence, ErrorStage::Recover,
@@ -2299,7 +2386,7 @@ PersistenceStore::LoadOutcome FilePersistenceStore::load() {
 
 PersistenceStore::SaveOutcome MemoryPersistenceStore::save(const PersistedState& state) {
   SaveOutcome outcome;
-  const EncodeOutcome encoded = encode_persisted_state(state);
+  const EncodeOutcome encoded = encode_loadable_state(state);
   if (!encoded.ok()) {
     outcome.status = encoded.status;
     outcome.error = encoded.error;
